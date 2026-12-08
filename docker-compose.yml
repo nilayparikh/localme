@@ -1,0 +1,327 @@
+name: spark-llm-proxy
+
+services:
+  gomodel:
+    image: enterpilot/gomodel:latest
+    restart: unless-stopped
+    ports:
+      - "${GOMODEL_BIND_ADDR:-0.0.0.0}:${GOMODEL_PORT:-8080}:8080"
+    env_file:
+      - .env
+    environment:
+      # Required: fail fast instead of starting without authentication.
+      GOMODEL_MASTER_KEY: ${GOMODEL_MASTER_KEY:?set GOMODEL_MASTER_KEY in .env}
+
+      # OpenCode Go (cloud). A blank key disables the provider.
+      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
+      OPENCODE_GO_MODELS: ${OPENCODE_GO_MODELS:-}
+      # Allowlist mode makes OPENCODE_GO_MODELS authoritative: models outside
+      # the list are refused with 404 model_not_found.
+      OPENCODE_GO_MODELS_MODE: ${OPENCODE_GO_MODELS_MODE:-allowlist}
+
+      # Local vLLM. A blank base URL disables the provider.
+      VLLM_BASE_URL: ${VLLM_BASE_URL:-}
+      VLLM_MODELS: ${VLLM_MODELS:-${VLLM_MODEL:-}}
+      # Same guarantee for the local provider.
+      VLLM_MODELS_MODE: ${VLLM_MODELS_MODE:-allowlist}
+      VLLM_API_KEY: ${VLLM_API_KEY:-}
+
+      # Persist dashboard keys and usage in the named volume.
+      STORAGE_TYPE: sqlite
+      SQLITE_PATH: /app/data/gomodel.db
+
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      TZ: ${TZ:-UTC}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - gomodel_data:/app/data
+    networks:
+      - default
+      - gomodel_internal
+
+  vllm:
+    image: ${VLLM_IMAGE:-eugr/spark-vllm-b12x:latest}
+    restart: unless-stopped
+    # Match eugr/spark-vllm-docker solo mode. Host networking keeps the
+    # existing GoModel endpoint at host.docker.internal:8000 and avoids
+    # changing the proven B12X/NCCL setup. No ports or Compose networks.
+    network_mode: host
+    privileged: true
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      # Solo-mode bootstrap. vLLM creates process groups even for one GPU;
+      # keep their bootstrap local.
+      VLLM_HOST_IP: 127.0.0.1
+      NCCL_SOCKET_IFNAME: lo
+      NCCL_IB_DISABLE: "1"
+      GLOO_SOCKET_IFNAME: lo
+      TP_SOCKET_IFNAME: lo
+      NCCL_IGNORE_CPU_AFFINITY: "1"
+
+      # Qwen3.8-Flash-Next-FP4 solo recipe.
+      PYTORCH_ALLOC_CONF: "per_process_memory_fraction:0.8"
+      VLLM_PLE_TABLE_MEMORY: disk
+      B12X_DISK_BACKEND: io_uring
+      CUTE_DSL_ARCH: sm_121a
+      SAFETENSORS_FAST_GPU: "1"
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+      VLLM_SSM_CONV_STATE_LAYOUT: DS
+      VLLM_USE_AOT_COMPILE: "1"
+      VLLM_USE_MEGA_AOT_ARTIFACT: "1"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      B12X_POLICY_MODE: auto
+      VLLM_MXFP8_LM_HEAD: "1"
+      VLLM_B12X_MOE_FP4_LAYER_MAX_INPUT_SCALE: w13
+      VLLM_B12X_MOE_FP4_FORCE_A16: "1"
+      B12X_W4A16_A4_PREFILL: "1"
+
+      # Optional auth and cache/token settings.
+      VLLM_API_KEY: ${VLLM_API_KEY:-}
+      HF_HOME: /root/.cache/huggingface
+      HF_TOKEN: ${HF_TOKEN:-}
+    # The upstream image's NVIDIA entrypoint is bypassed, matching
+    # launch-cluster.sh's --entrypoint=. vllm serve is PID 1 so Compose
+    # owns signals, restart, logs, and health.
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        exec vllm serve "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}" \
+          --host 0.0.0.0 \
+          --port 8000 \
+          --tensor-parallel-size 1 \
+          --pipeline-parallel-size 1 \
+          --mamba-cache-mode align \
+          --enable-prefix-caching \
+          --enable-chunked-prefill \
+          --dtype bfloat16 \
+          --kv-cache-dtype fp8 \
+          --quantization modelopt_mixed \
+          --block-size 16 \
+          --load-format b12x \
+          --max-model-len 262144 \
+          --max-num-seqs 8 \
+          --max-num-batched-tokens 4096 \
+          --speculative-config '{"method":"mtp","num_speculative_tokens":4}' \
+          --gdn-decode-kernel b12x \
+          --linear-backend b12x \
+          --moe-backend b12x \
+          --no-enable-flashinfer-autotune \
+          --mm-encoder-tp-mode data \
+          --reasoning-parser qwen3 \
+          --tool-call-parser qwen3_xml \
+          --enable-auto-tool-choice \
+          --compilation-config '{"pass_config":{"fuse_act_quant":true}}' \
+          --gpu-memory-utilization 0.8
+    volumes:
+      - ${VLLM_HF_CACHE:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
+      - ${HOME}/.cache/vllm:/root/.cache/vllm
+      - ${HOME}/.cache/flashinfer:/root/.cache/flashinfer
+      - ${HOME}/.cache/b12x:/root/.cache/b12x
+      - ${HOME}/.triton:/root/.triton
+      - ${HOME}/.tilelang:/root/.tilelang
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+      memlock: -1
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 30m
+    stop_grace_period: 2m
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # One-shot model downloader. Runs only with:
+  #   docker compose --profile setup run --rm vllm-download
+  # It repairs cache ownership to VLLM_UID:VLLM_GID after downloading.
+  vllm-download:
+    image: ${VLLM_IMAGE:-eugr/spark-vllm-b12x:latest}
+    profiles: ["setup"]
+    # Root is required for the final chown back to the host UID/GID.
+    user: "0:0"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        hf download "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}"
+        chown -R "${VLLM_UID:-1000}:${VLLM_GID:-1000}" /hf-cache
+    environment:
+      HF_HOME: /hf-cache
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - ${VLLM_HF_CACHE:-${HOME}/.cache/huggingface}:/hf-cache
+    restart: "no"
+
+  open-webui:
+    image: openwebui/open-webui:0.13.5
+    restart: unless-stopped
+    depends_on:
+      gomodel:
+        condition: service_healthy
+    environment:
+      # The only model backend: GoModel's OpenAI-compatible endpoint.
+      OPENAI_API_BASE_URL: http://gomodel:8080/v1
+      OPENAI_API_KEY: ${OPENWEBUI_GOMODEL_API_KEY:-}
+      ENABLE_OPENAI_API: "true"
+      ENABLE_OLLAMA_API: "false"
+      OPENAI_API_CONFIGS: '{"0":{"enable":true}}'
+      ENABLE_FORWARD_USER_INFO_HEADERS: "true"
+
+      # Environment variables win. Admin UI changes are session-only and
+      # revert on the next restart.
+      ENABLE_PERSISTENT_CONFIG: "false"
+
+      # Tether is Open WebUI's BYO-connection relay. Hide it in the UI;
+      # Caddy also blocks its endpoints.
+      ENABLE_WEBSOCKET_SUPPORT: "false"
+
+      # Authentication: create the single admin on first start; block signups.
+      WEBUI_AUTH: "true"
+      WEBUI_SECRET_KEY: ${OPENWEBUI_SECRET_KEY:-}
+      WEBUI_ADMIN_EMAIL: ${OPENWEBUI_ADMIN_EMAIL:-admin@example.com}
+      WEBUI_ADMIN_PASSWORD: ${OPENWEBUI_ADMIN_PASSWORD:-}
+      WEBUI_ADMIN_NAME: ${OPENWEBUI_ADMIN_NAME:-Admin}
+      ENABLE_SIGNUP: "false"
+      DEFAULT_USER_ROLE: pending
+
+      # No outbound internet; the internal network has no gateway anyway.
+      OFFLINE_MODE: "true"
+      ENABLE_VERSION_UPDATE_CHECK: "false"
+      ENABLE_COMMUNITY_SHARING: "false"
+
+      TZ: ${TZ:-UTC}
+    # Compose interpolates the whole file before choosing services, so `:?`
+    # guards here would block the GoModel-only bootstrap step. Check at
+    # container start instead, where only the UI container fails.
+    command:
+      - bash
+      - -c
+      - |
+        set -e
+        : "$${OPENAI_API_KEY:?OPENWEBUI_GOMODEL_API_KEY is not set in .env}"
+        : "$${WEBUI_SECRET_KEY:?OPENWEBUI_SECRET_KEY is not set in .env}"
+        : "$${WEBUI_ADMIN_PASSWORD:?OPENWEBUI_ADMIN_PASSWORD is not set in .env}"
+        exec bash start.sh
+    volumes:
+      - open_webui_data:/app/backend/data
+    networks:
+      - gomodel_internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/ready >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  open-webui-proxy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    depends_on:
+      open-webui:
+        condition: service_healthy
+    ports:
+      - "${OPENWEBUI_BIND_ADDR:-0.0.0.0}:${OPENWEBUI_PORT:-3000}:8080"
+    environment:
+      # Caddy rejects anything outside loopback and RFC1918. The Compose
+      # default covers 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12,
+      # 192.168.0.0/16, and IPv6 loopback/private/link-local.
+      OPENWEBUI_ALLOWED_NETWORKS: "${OPENWEBUI_ALLOWED_NETWORKS:-127.0.0.1/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128 fc00::/7 fe80::/10}"
+    volumes:
+      - ./config/open-webui-proxy/Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      - default
+      - gomodel_internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  # Optional browser MCP sidecars. Profile-gated so the default inference
+  # stack is unchanged. Both endpoints are loopback-only and have no auth.
+  codefreedom-web:
+    profiles: ["browser"]
+    image: ${CODEFREEDOM_WEB_IMAGE:-spark-codefreedom-web:local}
+    build:
+      context: ./docker/codefreedom
+      dockerfile: web/Dockerfile.Web
+    restart: unless-stopped
+    ports:
+      - "${CODEFREEDOM_WEB_BIND_ADDR:-127.0.0.1}:${CODEFREEDOM_WEB_PORT:-8420}:8420"
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      - codefreedom_web_data:/userdata
+    shm_size: "192m"
+    mem_limit: 2g
+    memswap_limit: 2g
+    healthcheck:
+      # GET /mcp intentionally returns 406 without an MCP session.
+      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8420/mcp)\" = 406"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  codefreedom-chrome:
+    profiles: ["browser"]
+    image: ${CODEFREEDOM_CHROME_IMAGE:-spark-codefreedom-chrome:local}
+    build:
+      context: ./docker/codefreedom
+      dockerfile: chrome/Dockerfile.Chrome
+    restart: unless-stopped
+    ports:
+      # CDP goes through socat inside the container: host 9222 -> 9220.
+      - "${CODEFREEDOM_CHROME_BIND_ADDR:-127.0.0.1}:${CODEFREEDOM_CHROME_CDP_PORT:-9222}:9220"
+      - "${CODEFREEDOM_CHROME_BIND_ADDR:-127.0.0.1}:${CODEFREEDOM_CHROME_MCP_PORT:-9223}:9223"
+    environment:
+      TZ: ${TZ:-UTC}
+      CHROME_DEBUG_PORT: "9222"
+      CDP_PROXY_PORT: "9220"
+      MCP_PORT: "9223"
+      MCP_PATH: "/mcp"
+      CHROME_DATA_DIR: "/data/chrome"
+    volumes:
+      - ${CODEFREEDOM_CHROME_PROFILE:-${HOME}/.codefreedom/spark-chrome}:/data/chrome
+    shm_size: "512m"
+    healthcheck:
+      # MCP answers 400 to a plain GET; a successful connection is enough.
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9222/json/version >/dev/null && curl -s -o /dev/null http://127.0.0.1:9223/mcp"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  gomodel_data:
+  open_webui_data:
+  codefreedom_web_data:
+
+networks:
+  gomodel_internal:
+    internal: true
