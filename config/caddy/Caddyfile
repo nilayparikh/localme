@@ -1,0 +1,98 @@
+# Unified LAN edge proxy.
+#
+# Open WebUI stays at the root because it does not support subpaths.
+# Other applications use dedicated prefixes:
+#   /gomodel          GoModel API, dashboard, assets, and health
+#   /vllm             vLLM OpenAI-compatible API and health
+#   /web-fetch        web-fetch MCP
+#   /chrome-devtools  Chrome DevTools MCP
+#   /caddy            Caddy edge health
+#
+# Port 80 only. TLS on 443 is reserved for a later phase.
+{
+	auto_https off
+
+	# Caddy orders `abort` after `handle` by default, which would let proxied
+	# routes run before the LAN guard. Force the guard to run first.
+	order abort before handle
+}
+
+(lan_guard) {
+	@not_lan not remote_ip {$CADDY_ALLOWED_NETWORKS}
+	abort @not_lan
+}
+
+:80 {
+	import lan_guard
+
+	# Open WebUI's bring-your-own-connection relay and machine endpoints.
+	@blocked path /api/v1/tether* /api/v1/machines*
+	handle @blocked {
+		respond 404
+	}
+
+	# GoModel health alias under its own prefix.
+	handle /gomodel/healthz {
+		rewrite * /gomodel/health
+		reverse_proxy gomodel:8080
+	}
+
+	# GoModel native API, dashboard, assets, and health.
+	@gomodel path /gomodel /gomodel/*
+	handle @gomodel {
+		reverse_proxy gomodel:8080 {
+			flush_interval -1
+		}
+	}
+
+	# vLLM health under its own prefix.
+	handle /vllm/healthz {
+		rewrite * /health
+		reverse_proxy {$CADDY_VLLM_UPSTREAM}
+	}
+
+	# vLLM OpenAI-compatible API. Strip /vllm before forwarding.
+	@vllm path /vllm /vllm/*
+	handle @vllm {
+		uri strip_prefix /vllm
+		reverse_proxy {$CADDY_VLLM_UPSTREAM} {
+			flush_interval -1
+		}
+	}
+
+	# MCP health checks. The MCP listeners answer 406/400 to a plain GET,
+	# so the edge exposes a simple liveness response here.
+	handle /web-fetch/healthz {
+		respond "ok" 200
+	}
+
+	handle /chrome-devtools/healthz {
+		respond "ok" 200
+	}
+
+	handle /caddy/healthz {
+		respond "ok" 200
+	}
+
+	# Web fetch MCP: /web-fetch/mcp -> web-fetch:8420/mcp
+	handle_path /web-fetch/* {
+		reverse_proxy web-fetch:8420 {
+			flush_interval -1
+		}
+	}
+
+	# Chrome DevTools MCP: /chrome-devtools/mcp -> chrome-devtools:9223/mcp
+	handle_path /chrome-devtools/* {
+		reverse_proxy chrome-devtools:9223 {
+			flush_interval -1
+		}
+	}
+
+	# Open WebUI at the root. Its /api, /admin, /static, /_app, and app routes
+	# all remain under the root as the upstream expects.
+	handle {
+		reverse_proxy open-webui:8080 {
+			flush_interval -1
+		}
+	}
+}
