@@ -80,8 +80,9 @@ If the host user is not UID 1000, adjust ownership explicitly.
 
 ## Connecting from an agent
 
-- MCP: `http://127.0.0.1:9223/mcp`
-- CDP: `http://127.0.0.1:9222`
+- MCP through Caddy: `http://<host>/chrome-devtools/mcp`
+- MCP standalone: `http://127.0.0.1:9223/mcp`
+- CDP: `http://127.0.0.1:9222` (loopback only)
 - DevTools: `devtools://devtools/bundled/inspector.html?ws=127.0.0.1:9222`
 
 ## Environment variables

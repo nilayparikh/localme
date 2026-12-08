@@ -1,94 +1,144 @@
 # spark-llm-proxy
 
-Docker Compose stack that runs **GoModel** on port `8080` as the reverse proxy / AI gateway for exactly two upstream providers:
+Docker Compose stack with a single LAN entry point on **port `80`**. Caddy fronts **GoModel**, **Open WebUI**, **vLLM**, and both browser MCP sidecars:
 
 - **OpenCode Go** (cloud)
 - **vLLM** (local, bundled in this Compose project) using the [`eugr/spark-vllm-docker`](https://github.com/eugr/spark-vllm-docker) Single Spark Qwen3.8 Flash Next FP4 Local recipe
 
-It also runs **Open WebUI** on port `3000` as a bundled chat UI that is hard-locked to GoModel: every chat goes through the gateway, and the UI cannot add or reach another model provider. vLLM runs as part of the stack on the host network and is managed by Compose.
+GoModel is the reverse proxy / AI gateway for exactly two upstream providers. Open WebUI is hard-locked to GoModel: every chat goes through the gateway, and the UI cannot add or reach another model provider. vLLM runs as part of the stack on the host network and is managed by Compose.
 
-Two optional, independent browser MCP sidecars are vendored in this repository:
-**`web-fetch`** (`web_fetch`) and **`chrome-devtools`** (Chrome
-DevTools MCP). They are not connected to GoModel, Open WebUI, or Caddy.
+Two optional browser MCP sidecars are vendored in this repository:
+**`web-fetch`** (`web_fetch`) and **`chrome-devtools`** (Chrome DevTools MCP).
+Caddy exposes them under `/web-fetch` and `/chrome-devtools` and keeps them off
+the LAN directly.
 
 ## Scope
 
 | In scope | Out of scope |
 |---|---|
-| GoModel container on port `8080` | Building a custom vLLM image |
+| Caddy edge on port `80` for UI, inference, and MCP | Public internet ingress |
+| GoModel container behind Caddy | Building a custom vLLM image |
 | OpenCode Go provider | Multi-node vLLM or multiple local models |
-| Bundled vLLM container serving Qwen3.8-Flash-Next-FP4-Local | Additional upstream providers (OpenAI, Gemini, Ollama, OpenRouter, etc.) |
-| Open WebUI container on port `3000` | A reverse proxy for GoModel inference or TLS termination |
-| Caddy sidecar that publishes the UI to loopback/LAN sources | Redis or PostgreSQL |
+| Bundled vLLM serving Qwen3.8-Flash-Next-FP4-Local | Additional upstream providers (OpenAI, Gemini, Ollama, OpenRouter, etc.) |
+| Open WebUI behind Caddy | TLS on port `443` (reserved for a later phase) |
+| LAN source allowlist and Tether/machine path blocks | Redis or PostgreSQL |
 | Optional `web-fetch` fetch-only MCP sidecar | Web search (`web_search`, search engines, parsers) |
-| Optional `chrome-devtools` Chrome DevTools MCP sidecar | Authentication or TLS on the MCP endpoints |
+| Optional `chrome-devtools` Chrome DevTools MCP sidecar | Authentication on the MCP endpoints |
 | `.env` plus per-service runtime config under `config/` | `config.yaml` |
-| Dashboard keys and usage persistence | Caddy proxying for vLLM or MCP |
+| Dashboard keys and usage persistence | Chrome CDP path proxying |
 | Open WebUI data persistence | |
 | Vendored MCP container source built locally | |
 
-The only extra proxy is a small Caddy sidecar that publishes Open WebUI to loopback and private-network sources. GoModel remains the inference reverse proxy. Caddy does not proxy vLLM or the MCP sidecars.
+Caddy is the only LAN-facing HTTP entry point. GoModel, Open WebUI, and both MCP servers are reached through it. Chrome CDP remains loopback-only because its WebSocket URLs cannot be safely path-proxied.
 
-The Anthropic-compatible `/v1/messages` endpoint is a client-facing protocol, not a third upstream provider: requests still route to `opencode_go` or `vllm`.
+The Anthropic-compatible `/gomodel/v1/messages` endpoint is a client-facing protocol, not a third upstream provider: requests still route to `opencode_go` or `vllm`.
 
 ## Architecture
 
 ```text
-Browser ──► Caddy :3000 ──► Open WebUI ──┐
-                                         │ internal Docker network
-                                         ▼
-OpenCode / Claude Code / curl ──────► GoModel :8080
-                                         │
-                         ┌───────────────┴───────────────┐
-                         ▼                               ▼
-                   OpenCode Go (cloud)           vllm :8000
-                                                 host network
-                                                 eugr/spark-vllm-b12x
-                                                 Qwen3.8-Flash-Next-FP4-Local
+Browser ───────────────► Caddy :80 ──► /          Open WebUI
+OpenCode / Claude Code ─► Caddy :80 ──► /gomodel  GoModel ──┬─► OpenCode Go
+curl / API client ──────► Caddy :80 ──► /gomodel  GoModel ──┴─► vLLM :8000
+curl / API client ──────► Caddy :80 ──► /vllm
+MCP client ─────────────► Caddy :80 ──► /web-fetch
+MCP client ─────────────► Caddy :80 ──► /chrome-devtools
 ```
+
+Caddy routes by path on port `80`:
+
+| Path | Upstream |
+|---|---|
+| `/` and all UI paths | Open WebUI |
+| `/gomodel` and `/gomodel/*` | GoModel API, health, dashboard, and assets |
+| `/vllm` and `/vllm/*` | vLLM (prefix stripped) |
+| `/web-fetch/*` | web-fetch MCP (prefix stripped) |
+| `/chrome-devtools/*` | chrome-devtools MCP (prefix stripped) |
+| `/caddy/healthz` | Caddy |
+
+GoModel runs with `BASE_PATH=/gomodel`, so its API, health, assets, and
+dashboard live under `/gomodel/*`. Open WebUI is served at the root because the
+upstream image does not support subpath hosting; its `/api`, `/admin`, `/static`,
+`/_app`, and app routes work unmodified.
 
 GoModel selects the upstream from the model ID prefix:
 
 - `opencode_go/<model-id>` → OpenCode Go
 - `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local` → local vLLM
 
-GoModel also accepts the unqualified upstream ID, but the qualified form is what `/v1/models` returns and is what this README uses.
+GoModel also accepts the unqualified upstream ID, but the qualified form is what `/gomodel/v1/models` returns and is what this README uses.
 
 Open WebUI is a client, not a provider. It has one OpenAI-compatible connection,
-`http://gomodel:8080/v1`, and lives only on the `gomodel_internal` network with
+`http://gomodel:8080/gomodel/v1`, and lives only on the `gomodel_internal` network with
 GoModel. That network is `internal: true`, so the UI has no route to the
-internet, the host, or vLLM. A small Caddy sidecar joins the internal and default
-networks, publishes port `3000`, accepts only loopback/private source addresses,
-and blocks Open WebUI's Tether/machine endpoints. Caddy does not proxy GoModel
-inference traffic.
+internet, the host, or vLLM. Caddy joins the internal and default networks,
+publishes port `80`, accepts only loopback/private source addresses, and blocks
+Open WebUI's Tether/machine endpoints.
 
 The bundled vLLM uses host networking and listens on port `8000`. GoModel
-reaches it at `http://host.docker.internal:8000/v1`; Open WebUI, which is only on
-the internal network, cannot reach it.
+reaches it at `http://host.docker.internal:8000/v1`; Caddy reaches it at
+`host.docker.internal:8000` for `/vllm/*`. Open WebUI, which is only on the
+internal network, cannot reach it. Direct vLLM on `8000` is still exposed on the
+LAN until the optional isolation phase; use `/vllm/*` for proxied access.
 
-The optional MCP sidecars are separate from the inference path:
+The optional MCP sidecars are attached to the Compose default network. They
+have no host ports; Caddy exposes them by path:
 
 ```text
-MCP client ──► 127.0.0.1:8420/mcp ──► web-fetch (Camoufox)
-MCP client ──► 127.0.0.1:9223/mcp ──► chrome-devtools (Chrome DevTools MCP)
-MCP client ──► 127.0.0.1:9222      ──► Chrome CDP (direct)
+MCP client ──► http://<host>/web-fetch/mcp       ──► web-fetch (Camoufox)
+MCP client ──► http://<host>/chrome-devtools/mcp ──► chrome-devtools (Chrome DevTools MCP)
+MCP client ──► 127.0.0.1:9222                   ──► Chrome CDP (loopback only)
 ```
 
-They join the Compose default network but are not attached to
-`gomodel_internal`, and Caddy does not front them. Their build source lives
-under `docker/browser/`; per-service runtime config lives under `config/`.
+Their build source lives under `docker/browser/`; per-service runtime config
+lives under `config/`.
 
 Compose cannot filter a published port by source CIDR. It can only bind the port
 to a host interface (`127.0.0.1`, a LAN IP, or `0.0.0.0`). The private-source
 allowlist is therefore enforced by Caddy, not by the Compose port mapping.
+
+## URL paths to configure
+
+Use these exact URLs in clients. Replace `<host>` with the Spark's hostname or
+LAN IP.
+
+| What you are configuring | URL to enter | Path notes |
+|---|---|---|
+| Open WebUI | `http://<host>/` | UI entry and all nested UI routes. No prefix. |
+| GoModel — OpenAI-compatible client | `http://<host>/gomodel/v1` | Base URL includes `/gomodel/v1`; clients append `/models`, `/chat/completions`, `/responses`, etc. |
+| GoModel — Anthropic-compatible client | `http://<host>/gomodel` | Base URL has no `/v1`; Claude Code appends `/v1/messages`. |
+| GoModel — dashboard | `http://<host>/gomodel/admin/dashboard` | Nested under the GoModel prefix. |
+| vLLM — via Caddy | `http://<host>/vllm/v1` | `/vllm` is stripped before forwarding to vLLM. |
+| Web fetch MCP | `http://<host>/web-fetch/mcp` | Exact `/mcp` path under `/web-fetch`. |
+| Chrome DevTools MCP | `http://<host>/chrome-devtools/mcp` | Exact `/mcp` path under `/chrome-devtools`. |
+| Web UI health | `http://<host>/health` | Proxied to Open WebUI `/health`. |
+| GoModel health | `http://<host>/gomodel/health` | Native GoModel health. `/gomodel/healthz` is an alias. |
+| vLLM health | `http://<host>/vllm/health` | Native vLLM health. `/vllm/healthz` is an alias. |
+| Web fetch health | `http://<host>/web-fetch/healthz` | Edge liveness. MCP itself answers `406` at `/web-fetch/mcp`. |
+| Chrome MCP health | `http://<host>/chrome-devtools/healthz` | Edge liveness. MCP answers `400` at `/chrome-devtools/mcp`. |
+| Caddy health | `http://<host>/caddy/healthz` | Edge liveness, returns `ok`. |
+| Chrome CDP | `http://127.0.0.1:9222` | Loopback only. Not proxied through Caddy. |
+
+Path rules:
+
+- Open WebUI is at the root because it does not support subpath hosting.
+- GoModel runs with `BASE_PATH=/gomodel`; its API, dashboard, assets, and health
+  are all under `/gomodel/*`. There is no root `/v1` alias.
+- MCP clients must use the full `/mcp` URL. A plain browser `GET` returns `406`
+  on `/web-fetch/mcp` and `400` on `/chrome-devtools/mcp`; both are expected
+  without an MCP session.
+- `/vllm/*` bypasses GoModel's keys and model allowlists. Set `VLLM_API_KEY` if
+  the vLLM endpoint must be authenticated.
+- If Nvidia Sync or another tunnel presents a CGNAT source, add
+  `100.64.0.0/10` to `CADDY_ALLOWED_NETWORKS`; otherwise Caddy aborts it.
 
 ## Requirements
 
 - Linux host, such as a DGX Spark GB10
 - NVIDIA GPU and driver with a working `nvidia-smi`, plus Docker GPU support (`--gpus all`)
 - Docker Engine 20.10+ with Compose v2 (the Compose file uses `host-gateway` and GPU device reservations)
-- Ports `8080` (GoModel), `3000` (Open WebUI), and `8000` (vLLM) free on the host
-- Optional sidecars: ports `8420` (web MCP), `9222` (Chrome CDP), and `9223` (Chrome MCP) free on the host
+- Port `80` free on the host; port `443` is reserved for a later TLS phase
+- Loopback ports `8080` (GoModel fallback) and `9222` (Chrome CDP)
+- vLLM port `8000` (currently on all host interfaces until the isolation phase)
 - About 18 GB for the vLLM image, 100 GB for the model cache, a few GB for compile caches, and 2 GB for Open WebUI
 - Sidecar resources: about 2 GB RAM for `web-fetch` and 512 MB shared memory for `chrome-devtools`
 - An OpenCode Go API key (optional if you only use local vLLM)
@@ -122,13 +172,13 @@ All values go in **`.env`** at the repository root. Never commit `.env`.
 | `VLLM_IMAGE` | No | Image for the bundled vLLM service and the one-shot downloader. Defaults to `eugr/spark-vllm-b12x:latest`; pin the digest for reproducibility. |
 | `VLLM_HF_CACHE` | No | Host path for the shared Hugging Face cache. Defaults to `$HOME/.cache/huggingface`. If set, use an absolute path. |
 | `VLLM_UID` / `VLLM_GID` | No | Host UID/GID used by the one-shot downloader to repair cache ownership. Defaults to `1000:1000`; find yours with `id -u` and `id -g`. |
-| `VLLM_API_KEY` | No | Set the same value for GoModel and vLLM. This protects `/v1` only, not `/invocations`, `/metrics`, or `/health`. |
+| `VLLM_API_KEY` | No | Set the same value for GoModel and vLLM. The bundled image then requires the key on every route except `/health`, `/ping`, `/load`, and `/version`; stock vLLM protects only the OpenAI `/v1` routes. |
 | `HF_TOKEN` | No | Do not store it in `.env`: `gomodel` receives every variable from that file. Export it in the shell for the downloader only. |
 
-Discover the real model ID directly from vLLM:
+Discover the real model ID through Caddy:
 
 ```bash
-curl -s http://127.0.0.1:8000/v1/models | jq -r '.data[].id'
+curl -s http://127.0.0.1/vllm/v1/models | jq -r '.data[].id'
 ```
 
 ### GoModel gateway
@@ -136,10 +186,18 @@ curl -s http://127.0.0.1:8000/v1/models | jq -r '.data[].id'
 | Variable | Required | What to put there |
 |---|---|---|
 | `GOMODEL_MASTER_KEY` | Yes | A long random string, for example the output of `openssl rand -hex 32`. Used by clients and the dashboard admin API. |
-| `GOMODEL_BIND_ADDR` | No | Host interface for the gateway: `0.0.0.0` (default), a specific LAN IP, or `127.0.0.1` for local-only access. GoModel has no source-CIDR filter. |
-| `GOMODEL_PORT` | No | Host port. Defaults to `8080`. |
+| `GOMODEL_PORT` | No | Loopback-only fallback port. Defaults to `8080`; LAN clients use Caddy on port `80`. |
 | `LOG_FORMAT` | No | `text` (default) or `json`. |
 | `TZ` | No | Container timezone. Defaults to `UTC`. |
+
+### Caddy edge proxy
+
+| Variable | Required | What to put there |
+|---|---|---|
+| `CADDY_BIND_ADDR` | No | Host interface for port `80`. Defaults to `0.0.0.0`; set a LAN IP for defense in depth. |
+| `CADDY_HTTP_PORT` | No | Host port for the edge. Defaults to `80`. |
+| `CADDY_ALLOWED_NETWORKS` | No | Space-separated CIDRs Caddy accepts. Defaults to loopback, Docker bridge, RFC1918, and IPv6 private/link-local ranges. Other sources get an aborted connection. |
+| `CADDY_VLLM_UPSTREAM` | No | vLLM upstream for `/vllm/*`. Defaults to `host.docker.internal:8000`. |
 
 ### Open WebUI
 
@@ -147,12 +205,9 @@ curl -s http://127.0.0.1:8000/v1/models | jq -r '.data[].id'
 |---|---|---|
 | `OPENWEBUI_GOMODEL_API_KEY` | Yes | A GoModel **managed key** restricted to `opencode_go/*` and `vllm/*`. Create it after GoModel starts (see [Quick start](#quick-start)). Do not use the master key. |
 | `OPENWEBUI_SECRET_KEY` | Yes | Random secret for Open WebUI sessions. Generate with `openssl rand -hex 32`. |
-| `OPENWEBUI_ADMIN_EMAIL` | Yes | Email for the single admin account created on first start. |
+| `OPENWEBUI_ADMIN_EMAIL` | No | Email for the single admin account created on first start. Defaults to `admin@example.com`; set your own. |
 | `OPENWEBUI_ADMIN_PASSWORD` | Yes | Strong password for that admin. Quote it in `.env` if it contains `#`, `$`, or spaces. |
 | `OPENWEBUI_ADMIN_NAME` | No | Display name for the admin. Defaults to `Admin`. |
-| `OPENWEBUI_BIND_ADDR` | No | Host interface for the UI: `0.0.0.0` (default), a specific LAN IP, or `127.0.0.1` for local-only access. |
-| `OPENWEBUI_PORT` | No | Host port for the UI. Defaults to `3000`. |
-| `OPENWEBUI_ALLOWED_NETWORKS` | No | Space-separated CIDRs Caddy accepts. Defaults to loopback, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and IPv6 private/link-local ranges. Other sources get HTTP `403`. |
 
 Open WebUI does **not** receive `GOMODEL_MASTER_KEY`, `OPENCODE_GO_API_KEY`, or
 `VLLM_API_KEY`. It gets only the restricted managed key.
@@ -162,18 +217,17 @@ Open WebUI does **not** receive `GOMODEL_MASTER_KEY`, `OPENCODE_GO_API_KEY`, or
 | Variable | Required | What to put there |
 |---|---|---|
 | `WEB_IMAGE` | No | Image for the fetch sidecar. Defaults to `spark-web-fetch:local` (built from `docker/browser/web/`). |
-| `WEB_BIND_ADDR` | No | Host interface for the web MCP port. Defaults to `127.0.0.1`. |
-| `WEB_PORT` | No | Host port for the web MCP endpoint. Defaults to `8420`. |
 | `CHROME_IMAGE` | No | Image for the Chrome sidecar. Defaults to `spark-chrome-devtools:local` (built from `docker/browser/chrome/`). |
-| `CHROME_BIND_ADDR` | No | Host interface for the CDP and MCP ports. Defaults to `127.0.0.1`. |
-| `CHROME_CDP_PORT` | No | Host CDP port. Defaults to `9222`; maps to container socat port `9220`. |
-| `CHROME_MCP_PORT` | No | Host MCP port. Defaults to `9223`. |
+| `CHROME_CDP_PORT` | No | Loopback CDP port. Defaults to `9222`; maps to container socat port `9220`. |
 | `CHROME_PROFILE` | No | Host directory for Chrome's persistent profile. Defaults to `$HOME/.local/share/spark-chrome`; must be writable by UID 1000. |
+
+The MCP endpoints themselves have no host ports. Use:
+`http://<host>/web-fetch/mcp` and `http://<host>/chrome-devtools/mcp`.
 
 Runtime config files that are bind-mounted into containers live under
 `config/<compose-service>/`. The only one today is
-`config/open-webui-proxy/Caddyfile`. The MCP sidecars are configured entirely
-through the variables above.
+`config/caddy/Caddyfile`. The MCP sidecars are configured entirely through the
+variables above.
 
 ### Where to put the values
 
@@ -181,11 +235,13 @@ through the variables above.
 - **After editing `.env`:** recreate the affected container so it receives the new environment:
 
   ```bash
-  docker compose up -d --force-recreate gomodel open-webui
+  docker compose up -d --force-recreate gomodel open-webui caddy
   ```
 
 - **vLLM service settings:** changes to `VLLM_IMAGE`, `VLLM_MODEL`, `VLLM_HF_CACHE`, or `VLLM_API_KEY` require `docker compose up -d --force-recreate vllm gomodel`. This reloads the model.
-- **Managed client keys and usage:** the GoModel dashboard at `/admin/dashboard`. These are stored in the `gomodel_data` volume, not in `.env`.
+- **Managed client keys and usage:** the GoModel dashboard at
+  `/gomodel/admin/dashboard`. These are stored in the `gomodel_data` volume,
+  not in `.env`.
 - **Open WebUI chats and settings:** the `open_webui_data` volume, not in `.env`.
 - **HF token:** keep `HF_TOKEN` out of `.env`, because `gomodel` receives every variable from that file. Export it only for the downloader command.
 - **No `config.yaml`.** This stack is env-first by design.
@@ -268,12 +324,12 @@ OPENCODE_GO_API_KEY='sk-example#value'
    ```bash
    docker compose up -d gomodel
    docker compose ps
-   curl -fsS http://127.0.0.1:8080/health
+   curl -fsS http://127.0.0.1:8080/gomodel/health
    ```
 
    ```bash
    set -a; . ./.env; set +a
-   curl -fsS -X POST http://127.0.0.1:8080/admin/auth-keys \
+   curl -fsS -X POST http://127.0.0.1:8080/gomodel/admin/auth-keys \
      -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
      -H "Content-Type: application/json" \
      -d '{
@@ -304,21 +360,21 @@ OPENCODE_GO_API_KEY='sk-example#value'
    docker compose ps
    ```
 
-   Expected: `vllm`, `gomodel`, `open-webui`, and `open-webui-proxy` are `Up`.
-   `vllm` can take several minutes to become healthy; the UI and cloud models
-   are available before the local model finishes loading.
+   Expected: `vllm`, `gomodel`, `open-webui`, and `caddy` are `Up`. `vllm` can
+   take several minutes to become healthy; the UI and cloud models are available
+   before the local model finishes loading.
 
-10. Verify the gateway and UI:
+10. Verify the gateway and UI through Caddy:
 
     ```bash
-    curl -fsS http://127.0.0.1:8080/health
-    curl -fsS http://127.0.0.1:3000/health
+    curl -fsS http://127.0.0.1/caddy/healthz
+    curl -fsS http://127.0.0.1/health
     ```
 
     ```bash
     set -a; . ./.env; set +a
     curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
-      http://127.0.0.1:8080/v1/models | jq -r '.data[].id'
+      http://127.0.0.1/gomodel/v1/models | jq -r '.data[].id'
     ```
 
     Expected: one `opencode_go/*` ID per model in `OPENCODE_GO_MODELS`, plus
@@ -329,8 +385,8 @@ OPENCODE_GO_API_KEY='sk-example#value'
 11. Open the UI and dashboard:
 
     ```text
-    http://<spark-host>:3000
-    http://<spark-host>:8080/admin/dashboard
+    http://<spark-host>/
+    http://<spark-host>/gomodel/admin/dashboard
     ```
 
     Sign in to the UI with `OPENWEBUI_ADMIN_EMAIL` /
@@ -348,8 +404,9 @@ OPENCODE_GO_API_KEY='sk-example#value'
     ```
 
     `docker compose up -d` does not start them because they are gated behind
-    the `browser` profile. See
-    [Browser MCP sidecars](#browser-mcp-sidecars-optional).
+    the `browser` profile. MCP clients then use:
+    `http://<host>/web-fetch/mcp` and `http://<host>/chrome-devtools/mcp`.
+    See [Browser MCP sidecars](#browser-mcp-sidecars-optional).
 
 ## Bundled vLLM service
 
@@ -370,11 +427,14 @@ host caches:
 - `~/.cache/vllm`, `~/.cache/flashinfer`, `~/.cache/b12x`
 - `~/.triton`, `~/.tilelang`
 
-Verify it directly:
+Verify it directly on the host, or through Caddy:
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8000/v1/models | jq -r '.data[].id'
+
+curl -fsS http://127.0.0.1/vllm/health
+curl -fsS http://127.0.0.1/vllm/v1/models | jq -r '.data[].id'
 ```
 
 Expected:
@@ -398,10 +458,11 @@ docker compose restart gomodel
 
 The bundled service is the default. To use a vLLM running elsewhere:
 
-1. Do not start the bundled service. Start only the gateway and UI:
-   `docker compose up -d gomodel open-webui open-webui-proxy`.
+1. Do not start the bundled service. Start only the gateway, UI, and edge:
+   `docker compose up -d gomodel open-webui caddy`.
 2. Set `VLLM_BASE_URL` to the external endpoint, for example
-   `http://<vllm-host-or-ip>:8000/v1`.
+   `http://<vllm-host-or-ip>:8000/v1`, and `CADDY_VLLM_UPSTREAM` to
+   `<vllm-host-or-ip>:8000`.
 3. Make sure the external vLLM listens on `0.0.0.0` (not only `127.0.0.1`) and
    that its firewall allows the connection from the Spark.
 4. Set `VLLM_API_KEY` to the same value as the external server if it uses
@@ -410,38 +471,41 @@ The bundled service is the default. To use a vLLM running elsewhere:
 
 ## Reverse-proxy behavior
 
-GoModel is the inference reverse proxy:
+Caddy is the LAN entry point on port `80`:
 
-- **Ingress:** port `8080` on the host.
-- **OpenAI-compatible routes:** `/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, and related `/v1/*` routes.
-- **Anthropic-compatible route:** `/v1/messages`.
+- **Open WebUI:** `/` and all UI routes, including `/api` and `/admin`.
+- **GoModel:** `/gomodel/*` for the API, health, assets, and dashboard.
+- **vLLM:** `/vllm/*`; Caddy strips `/vllm` before forwarding.
+- **MCP:** `/web-fetch/*` and `/chrome-devtools/*`; Caddy strips the app prefix.
+- **Blocked UI paths:** `/api/v1/tether*` and `/api/v1/machines*` return `404`.
+
+GoModel remains the inference reverse proxy:
+
+- **OpenAI-compatible routes:** `/gomodel/v1/models`,
+  `/gomodel/v1/chat/completions`, `/gomodel/v1/responses`,
+  `/gomodel/v1/embeddings`, and related `/gomodel/v1/*` routes.
+- **Anthropic-compatible route:** `/gomodel/v1/messages`.
 - **Provider selection:** the model ID prefix selects the upstream (`opencode_go/...` or `vllm/...`).
 - **Authentication:** `Authorization: Bearer <master-or-managed-key>` or `x-api-key: <master-or-managed-key>`.
 - **Persistence:** SQLite at `/app/data/gomodel.db` inside the `gomodel_data` named volume.
 
-The only other proxy is the Caddy sidecar that publishes Open WebUI on port
-`3000`. It does not proxy GoModel traffic. It forwards the UI to
-`open-webui:8080`, accepts only loopback/private source addresses, and returns
-`404` for `/api/v1/tether*` and `/api/v1/machines*`, closing Open WebUI's
-bring-your-own-connection paths. Non-private sources get `403 Forbidden`.
+Caddy accepts only configured LAN, loopback, and Docker bridge sources. A
+request from any other source is aborted without a response body. This is
+enforced with `remote_ip` plus an `abort` handler ordered before the route
+handlers.
 
-**vLLM is not behind Caddy.** It uses host networking on port `8000`, and
-GoModel is its only client at `http://host.docker.internal:8000/v1`. The
-optional MCP sidecars are also not behind Caddy: clients connect directly to
-`127.0.0.1:8420/mcp` and `127.0.0.1:9223/mcp`. Caddy is the Open WebUI edge,
-not a general-purpose ingress.
+**Chrome CDP is not proxied.** Chrome publishes only `127.0.0.1:9222`; its
+WebSocket URLs cannot be safely rewritten under a path. Use
+`/chrome-devtools/mcp` for remote Chrome access.
 
-Caddy sees host-published traffic as the Docker bridge gateway (`172.16.0.0/12`),
-so requests from the Docker host and the LAN are allowed. A request from a
-public source is rejected unless you deliberately add that source to
-`OPENWEBUI_ALLOWED_NETWORKS`.
+**vLLM direct access remains on `0.0.0.0:8000`** until the optional isolation
+phase. GoModel and Caddy use `host.docker.internal:8000`; LAN clients should use
+`/vllm/*`. If you do not need direct access, bind vLLM to the Docker bridge and
+update `CADDY_VLLM_UPSTREAM` in a later maintenance window.
 
-No separate reverse proxy is included for GoModel inference or vLLM. If you
-need TLS termination or a public hostname, put an external reverse proxy
-(Caddy, nginx, Traefik, or a load balancer) in front of ports `8080` and `3000`
-in a later phase. It must forward `/v1`, `/admin`, and `/health` for GoModel
-and preserve the `Authorization` or `x-api-key` header. Do not add a proxy in
-front of vLLM or the MCP sidecars without adding authentication first.
+Port `443` is not enabled yet. A later phase will add HTTPS with Caddy's
+internal CA and hostname certificates; a bare `:443` listener cannot issue a
+certificate.
 
 ## Open WebUI (GoModel-only UI)
 
@@ -449,19 +513,24 @@ Open WebUI is a chat UI bundled with the stack. It is a client, not a provider:
 every model request goes through GoModel, and the UI cannot add or reach another
 model provider.
 
+Open WebUI is served at the root because it does not support subpath hosting.
+Keep the Open WebUI image pinned and smoke-test login, chat, and admin after
+every UI upgrade.
+
 ### Hard lock
 
 The lock has four layers:
 
-1. **One model backend.** `OPENAI_API_BASE_URL=http://gomodel:8080/v1` is the
+1. **One model backend.** `OPENAI_API_BASE_URL=http://gomodel:8080/gomodel/v1` is the
    only OpenAI-compatible connection. Ollama is disabled
    (`ENABLE_OLLAMA_API=false`).
 2. **Environment wins.** `ENABLE_PERSISTENT_CONFIG=false` makes the env vars
    authoritative. Admin UI changes apply only to the running session and revert
    on restart. This is intentional.
 3. **No bypass paths.** `ENABLE_WEBSOCKET_SUPPORT=false` hides Tether, and the
-   Caddy sidecar blocks `/api/v1/tether*` and `/api/v1/machines*` with `404`.
-   Caddy also rejects source addresses outside loopback and RFC1918.
+   Caddy edge blocks `/api/v1/tether*` and
+   `/api/v1/machines*` with `404`.
+   Caddy also aborts source addresses outside the configured LAN ranges.
 4. **No network route.** Open WebUI is attached only to `gomodel_internal`
    (`internal: true`). It cannot reach the internet, the host, or vLLM; it can
    reach only GoModel and Caddy on that network.
@@ -490,7 +559,7 @@ You choose the catalog. The stack does not auto-populate it.
 non-empty, the Compose defaults (`OPENCODE_GO_MODELS_MODE=allowlist` and
 `VLLM_MODELS_MODE=allowlist`) make it authoritative:
 
-- Only listed models appear in `/v1/models` and in Open WebUI.
+- Only listed models appear in `/gomodel/v1/models` and in Open WebUI.
 - Requests for any other model return HTTP `404` with
   `code: model_not_found`.
 - Add or remove IDs in `.env`, then recreate GoModel:
@@ -528,17 +597,17 @@ work. Keep the list to models that actually respond for your account.
 
 ```bash
 # The UI is healthy through Caddy.
-curl -fsS http://127.0.0.1:3000/health
+curl -fsS http://127.0.0.1/health
 
 # Tether and machine endpoints are blocked.
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/api/v1/tether
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/api/v1/machines
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/api/v1/tether
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/api/v1/machines
 # Expected: 404 for both.
 
-# Non-private sources are rejected by Caddy.
-# From a host outside 127/8, 10/8, 172.16/12, and 192.168/16:
-curl -s -o /dev/null -w '%{http_code}\n' http://<spark-host>:3000/health
-# Expected: 403.
+# Non-allowed sources are rejected by Caddy with an aborted connection.
+# From a host outside the configured CADDY_ALLOWED_NETWORKS:
+curl -s -o /dev/null -w '%{http_code}\n' http://<spark-host>/health
+# Expected: curl reports "Empty reply from server".
 
 # Open WebUI cannot reach the internet or the vLLM service.
 docker compose exec open-webui \
@@ -551,7 +620,7 @@ docker compose exec open-webui \
 
 # Open WebUI can reach GoModel.
 docker compose exec open-webui \
-  curl -sS -o /dev/null -w '%{http_code}\n' http://gomodel:8080/health
+  curl -sS -o /dev/null -w '%{http_code}\n' http://gomodel:8080/gomodel/health
 # Expected: 200.
 ```
 
@@ -562,7 +631,7 @@ To test the config lock, change the OpenAI base URL in
 docker compose restart open-webui
 ```
 
-The connection must return to `http://gomodel:8080/v1` after the restart.
+The connection must return to `http://gomodel:8080/gomodel/v1` after the restart.
 
 ### Data and limits
 
@@ -573,23 +642,23 @@ The connection must return to `http://gomodel:8080/v1` after the restart.
 - The UI has no internet access by design. Features that require external
   services (web search, update checks, community sharing) are disabled or
   unavailable.
-- There is no TLS on port `3000`. Bind to `127.0.0.1` or put a TLS proxy/VPN in
-  front for remote access.
+- Port `80` is plain HTTP. Use a trusted LAN or VPN, or wait for the `443` phase
+  with Caddy's internal CA.
 
 ## Browser MCP sidecars (optional)
 
 Two standalone MCP sidecars provide browser access to MCP clients. They are
-independent of the inference stack: no GoModel, Open WebUI, Caddy, or proxy
-integration, and no shared network with the UI.
+independent of the inference path, and Caddy is their only LAN entry point.
 
-| Service | Endpoint | Purpose |
+| Service | URL to configure | Purpose |
 |---|---|---|
-| `web-fetch` | `http://127.0.0.1:8420/mcp` | Fetch page text with Camoufox |
-| `chrome-devtools` | `http://127.0.0.1:9223/mcp` | Chrome DevTools MCP (29 tools) |
-| `chrome-devtools` | `http://127.0.0.1:9222` | Chrome CDP for Playwright/Puppeteer |
+| `web-fetch` | `http://<host>/web-fetch/mcp` | Fetch page text with Camoufox |
+| `chrome-devtools` | `http://<host>/chrome-devtools/mcp` | Chrome DevTools MCP (29 tools) |
+| `chrome-devtools` | `http://127.0.0.1:9222` | Chrome CDP for local Playwright/Puppeteer |
 
-Both services are profile-gated. The default `docker compose up -d` does not
-build or start them.
+These paths are also listed with the rest of the stack in
+[URL paths to configure](#url-paths-to-configure). Both services are
+profile-gated. The default `docker compose up -d` does not build or start them.
 
 ### Build and start
 
@@ -624,13 +693,13 @@ Add both servers to `opencode.json`:
     "servers": {
       "web-fetch": {
         "type": "remote",
-        "url": "http://127.0.0.1:8420/mcp",
+        "url": "http://<host>/web-fetch/mcp",
         "oauth": false,
         "protocol": "legacy"
       },
       "chrome-devtools": {
         "type": "remote",
-        "url": "http://127.0.0.1:9223/mcp",
+        "url": "http://<host>/chrome-devtools/mcp",
         "oauth": false,
         "protocol": "legacy"
       }
@@ -639,14 +708,15 @@ Add both servers to `opencode.json`:
 }
 ```
 
-`protocol: "legacy"` is required for these Streamable HTTP servers. The old
-top-level `mcp` server entries are the V1 format.
+`protocol: "legacy"` is recommended for these Streamable HTTP servers: it skips
+the probe for the 2026-07-28 revision, which older servers do not answer. The
+old top-level `mcp` server entries are the V1 format.
 
 ### Claude Code
 
 ```bash
-claude mcp add --transport http web-fetch http://127.0.0.1:8420/mcp
-claude mcp add --transport http chrome-devtools http://127.0.0.1:9223/mcp
+claude mcp add --transport http web-fetch http://<host>/web-fetch/mcp
+claude mcp add --transport http chrome-devtools http://<host>/chrome-devtools/mcp
 ```
 
 ### `web_fetch` behavior
@@ -696,17 +766,19 @@ Health checks:
 
 ```bash
 docker compose ps web-fetch chrome-devtools
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8420/mcp  # 406 is expected
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/web-fetch/mcp  # 406 is expected
 curl -fsS http://127.0.0.1:9222/json/version
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9223/mcp  # 400 is expected
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/chrome-devtools/mcp  # 400 is expected
 ```
 
 ### Security
 
-- Neither endpoint has authentication. Both bind to `127.0.0.1` by default.
-- Do not publish them to `0.0.0.0` or an untrusted network.
+- Neither MCP endpoint has authentication. Caddy exposes them only to allowed
+  LAN sources; there are no direct host ports.
 - Chrome DevTools MCP can inspect and modify any data in the browser. Treat it
   as full control of the browser profile.
+- Chrome CDP stays loopback-only. Do not publish it to the LAN; use the Chrome
+  MCP endpoint instead.
 - Fetched pages are untrusted content. Prompt-injection text in a page is still
   untrusted input to the calling agent.
 - The Chrome profile contains cookies and local storage. Protect
@@ -735,7 +807,7 @@ OpenCode V2 uses a custom provider that points at GoModel's OpenAI-compatible en
          "env": ["GOMODEL_API_KEY"],
          "package": "@opencode/ai/providers/openai-compatible",
          "settings": {
-           "baseURL": "http://spark.local:8080/v1"
+           "baseURL": "http://spark.local/gomodel/v1"
          },
          "models": {
            "qwen3.8-flash-next": {
@@ -754,14 +826,14 @@ OpenCode V2 uses a custom provider that points at GoModel's OpenAI-compatible en
    }
    ```
 
-3. Replace `spark.local` with the Spark's hostname or IP. If OpenCode runs on the Spark itself, use `http://127.0.0.1:8080/v1`.
+3. Replace `spark.local` with the Spark's hostname or IP. If OpenCode runs on the Spark itself, use `http://127.0.0.1/gomodel/v1`.
 
 4. The cloud model entry is an example. List the real IDs and use the ones you want:
 
    ```bash
    set -a; . ./.env; set +a
    curl -s -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
-     http://127.0.0.1:8080/v1/models | jq -r '.data[].id'
+     http://127.0.0.1/gomodel/v1/models | jq -r '.data[].id'
    ```
 
    The OpenCode reference is `gomodel/<key>`; the `modelID` field is the ID sent to GoModel. For example, `gomodel/qwen3.8-flash-next` sends `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`.
@@ -771,7 +843,7 @@ OpenCode V2 uses a custom provider that points at GoModel's OpenAI-compatible en
 Claude Code can use GoModel's Anthropic-compatible endpoint. This is a client protocol, not an additional provider: requests still route to `opencode_go` or `vllm`.
 
 ```bash
-export ANTHROPIC_BASE_URL=http://spark.local:8080
+export ANTHROPIC_BASE_URL=http://spark.local/gomodel
 export ANTHROPIC_AUTH_TOKEN='<master-key-or-managed-key>'
 export ANTHROPIC_MODEL=vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local
 claude
@@ -791,14 +863,14 @@ All examples use the master key. A managed key from the dashboard works the same
 ```bash
 set -a; . ./.env; set +a
 curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
-  http://127.0.0.1:8080/v1/models | jq
+  http://127.0.0.1/gomodel/v1/models | jq
 ```
 
 ### Chat with the local vLLM
 
 ```bash
 set -a; . ./.env; set +a
-curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+curl -fsS http://127.0.0.1/gomodel/v1/chat/completions \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -810,11 +882,11 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 
 ### Chat with OpenCode Go
 
-Replace `<cloud-model>` with an ID from `/v1/models`:
+Replace `<cloud-model>` with an ID from `/gomodel/v1/models`:
 
 ```bash
 set -a; . ./.env; set +a
-curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+curl -fsS http://127.0.0.1/gomodel/v1/chat/completions \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -828,7 +900,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 
 ```bash
 set -a; . ./.env; set +a
-curl -fsS http://127.0.0.1:8080/v1/messages \
+curl -fsS http://127.0.0.1/gomodel/v1/messages \
   -H "x-api-key: $GOMODEL_MASTER_KEY" \
   -H "anthropic-version: 2023-06-01" \
   -H "content-type: application/json" \
@@ -844,15 +916,20 @@ curl -fsS http://127.0.0.1:8080/v1/messages \
 Open:
 
 ```text
-http://<spark-host>:8080/admin/dashboard
+http://<spark-host>/gomodel/admin/dashboard
 ```
+
+The loopback fallback remains at
+`http://127.0.0.1:8080/gomodel/admin/dashboard` on the host.
 
 - Log in with `GOMODEL_MASTER_KEY`.
 - Create managed keys for individual clients or tools.
 - Managed keys and usage records persist in the `gomodel_data` named volume.
 - Admin API calls require `Authorization: Bearer <GOMODEL_MASTER_KEY>`.
 
-The dashboard shell is public, but admin data and API operations require the master key.
+The dashboard shell is public, but admin data and API operations require a
+credential: `GOMODEL_MASTER_KEY` or a managed key carrying the `admin`
+API-access group.
 
 ## Operations
 
@@ -861,7 +938,7 @@ The dashboard shell is public, but admin data and API operations require the mas
 ```bash
 docker compose logs -f vllm
 docker compose logs -f gomodel
-docker compose logs -f open-webui open-webui-proxy
+docker compose logs -f open-webui caddy
 docker compose logs -f web-fetch chrome-devtools
 ```
 
@@ -870,7 +947,7 @@ docker compose logs -f web-fetch chrome-devtools
 ```bash
 docker compose restart vllm
 docker compose restart gomodel
-docker compose restart open-webui open-webui-proxy
+docker compose restart open-webui caddy
 docker compose restart web-fetch chrome-devtools
 ```
 
@@ -879,7 +956,7 @@ reload `.env`. After changing `.env`, recreate the affected containers:
 
 ```bash
 docker compose up -d --force-recreate vllm
-docker compose up -d --force-recreate gomodel open-webui
+docker compose up -d --force-recreate gomodel open-webui caddy
 ```
 
 ### Upgrade images
@@ -903,10 +980,11 @@ docker compose down
 ```
 
 This stops vLLM and frees the GPU, and keeps the `gomodel_data`,
-`open_webui_data`, and `web_fetch_data` volumes, including dashboard
-keys, usage, chats, UI accounts, and the Camoufox profile. The host Hugging
-Face and compile caches remain on disk. The Chrome profile is a host bind
-mount at `$HOME/.local/share/spark-chrome` by default.
+`open_webui_data`, `web_fetch_data`, `caddy_data`, and `caddy_config`
+volumes, including dashboard keys, usage, chats, UI accounts, the Camoufox
+profile, and future TLS state. The host Hugging Face and compile caches remain
+on disk. The Chrome profile is a host bind mount at
+`$HOME/.local/share/spark-chrome` by default.
 
 To delete all data as well:
 
@@ -947,8 +1025,8 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 |---|---|---|
 | `401 Unauthorized` | Missing or wrong key, or wrong header | Use `Authorization: Bearer <key>` or `x-api-key: <key>`. Confirm the key in `.env` or the dashboard. |
 | `503 model registry not ready: no models have been loaded yet` | GoModel is still starting, or no provider is reachable | Wait a few seconds and retry. Check `docker compose logs gomodel` for provider errors. |
-| `/v1/models` has no `opencode_go/...` entries | `OPENCODE_GO_API_KEY` is blank or invalid | Set a valid key in `.env`, then `docker compose up -d --force-recreate gomodel`. |
-| `/v1/models` has no `vllm/...` entries | vLLM is unreachable, or `VLLM_BASE_URL`/`VLLM_MODEL` is blank | Check `docker compose ps vllm`, test `curl http://127.0.0.1:8000/v1/models`, check `.env`, then recreate GoModel. |
+| `/gomodel/v1/models` has no `opencode_go/...` entries | `OPENCODE_GO_API_KEY` is blank or invalid | Set a valid key in `.env`, then `docker compose up -d --force-recreate gomodel`. |
+| `/gomodel/v1/models` has no `vllm/...` entries | vLLM is unreachable, or `VLLM_BASE_URL`/`VLLM_MODEL` is blank | Check `docker compose ps vllm`, test `curl http://127.0.0.1:8000/v1/models`, check `.env`, then recreate GoModel. |
 | Local chat fails but the model is listed | GoModel can list the model before vLLM is ready, or the model ID does not match | Wait for vLLM to finish loading, then retry. Confirm `VLLM_MODEL` matches the vLLM `/v1/models` ID exactly. |
 | `connection refused` to vLLM | vLLM is stopped, crashed, or did not bind port `8000` | Check `docker compose logs vllm` and `ss -ltnp \| grep ':8000'`. Restart with `docker compose up -d vllm`. |
 | Port `8000` already in use | The old `vllm_node`/launch script or another service owns the port | Stop it (`docker stop vllm_node` or Ctrl-C the launcher), then `docker compose up -d vllm`. Do not run both. |
@@ -959,49 +1037,50 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 | vLLM returns `401` | `VLLM_API_KEY` is set on the server but not in GoModel, or the values differ | Set the same `VLLM_API_KEY` in `.env`, then recreate `vllm` and `gomodel`. |
 | Cache permission errors | Root-owned files from a previous container | Run the downloader to repair ownership, or `sudo chown -R "$(id -u):$(id -g)" ~/.cache/huggingface`. |
 | Dashboard loads but data requests fail | Not logged in, or the master key is wrong | Log in with `GOMODEL_MASTER_KEY`. Admin API calls need `Authorization: Bearer <master-key>`. |
-| `.env` changes have no effect | The container was restarted instead of recreated | Run `docker compose up -d --force-recreate gomodel open-webui`. |
-| Port `8080` already in use | Another service is bound to the port | Change `GOMODEL_PORT` in `.env`, then recreate the container. |
+| `.env` changes have no effect | The container was restarted instead of recreated | Run `docker compose up -d --force-recreate gomodel open-webui caddy`. |
+| Port `8080` already in use | Another service owns the loopback fallback port | Change `GOMODEL_PORT` in `.env`, then recreate GoModel. |
 | Open WebUI shows fewer cloud models than expected | `OPENCODE_GO_MODELS` restricts the list, or discovery returned 403 and GoModel fell back to its built-in 15 | Edit `OPENCODE_GO_MODELS` (see [Model selection](#model-selection-and-allowlists)), then `docker compose up -d --force-recreate gomodel`. |
 | A model returns `404 model_not_found` | The model is not in the provider allowlist | Add the exact ID to `OPENCODE_GO_MODELS` or `VLLM_MODELS`, then recreate GoModel. |
 | Open WebUI exits at startup | `OPENWEBUI_GOMODEL_API_KEY`, `OPENWEBUI_SECRET_KEY`, or `OPENWEBUI_ADMIN_PASSWORD` is blank | Check `docker compose logs open-webui`, fill `.env`, then `docker compose up -d --force-recreate open-webui`. |
 | Login fails after changing `OPENWEBUI_ADMIN_PASSWORD` | The admin is created only when the database has no users | Use the original password, or reset `open_webui_data` (destructive). |
 | Admin UI changes revert after restart | Expected with `ENABLE_PERSISTENT_CONFIG=false` | This is the lock. Change the environment in `.env` and recreate the container. |
 | Cannot add a provider or use Tether | Intended; Tether and machine endpoints are blocked, and the UI has no internet | Add providers in GoModel, not in Open WebUI. |
-| Port `3000` already in use | Another service is bound to the port | Change `OPENWEBUI_PORT` in `.env`, then recreate `open-webui-proxy`. |
-| `502 Bad Gateway` from Caddy | Open WebUI is still starting or unhealthy | Wait for `docker compose ps` to show healthy, then check `docker compose logs open-webui`. |
-| `403 Forbidden` from Caddy | The client source address is not in `OPENWEBUI_ALLOWED_NETWORKS` | Connect from the LAN/loopback, add the source CIDR to `OPENWEBUI_ALLOWED_NETWORKS`, or use a tunnel that presents a private/loopback source. Recreate `open-webui-proxy`. |
+| Port `80` already in use | Another service is bound to the edge port | Change `CADDY_HTTP_PORT` in `.env`, then recreate `caddy`. |
+| `502 Bad Gateway` from Caddy | The target is still starting or unhealthy | Check `docker compose ps` and the target log. MCP routes return `502` until the `browser` profile is started. |
+| Connection closed with no response | The client source is not in `CADDY_ALLOWED_NETWORKS` | Connect from the LAN/loopback, add the source CIDR to `CADDY_ALLOWED_NETWORKS`, or use a tunnel that presents a private/loopback source. Recreate `caddy`. |
 | Open WebUI model request returns `403` | The managed key does not allow that model or admin API | The UI key is limited to `opencode_go/*` and `vllm/*` with standard access. |
-| `web-fetch` is unhealthy | The MCP server is still starting, or port `8420` is in use | Startup takes about 20–30 seconds. Check `docker compose logs web-fetch`; change `WEB_PORT` if the host port is taken. |
+| `web-fetch` is unhealthy | The MCP server is still starting | Startup takes about 20–30 seconds. Check `docker compose logs web-fetch` and `docker compose ps web-fetch`. |
 | Chrome exits with `Failed to create a ProcessSingleton` | The host profile directory is not writable by UID 1000 | `mkdir -p "$HOME/.local/share/spark-chrome"` and `chown` it to `1000:1000` if needed. |
-| Chrome MCP on `9223` is unreachable | Chrome or `mcp-proxy` failed to start, or the port is already in use | Check `docker compose logs chrome-devtools` and `docker compose ps chrome-devtools`; change `CHROME_MCP_PORT` if needed. |
+| Chrome MCP path is unreachable | Chrome or `mcp-proxy` failed to start, or the profile is not running | Check `docker compose logs chrome-devtools` and use `http://<host>/chrome-devtools/mcp`. |
 | `web_fetch` returns `HTTP fetch blocked or empty` | Plain HTTP was requested with `use_browser: false` and the site rejected it | Retry with `use_browser: true` (the default). |
-| `GET /mcp` returns `406` on `8420` | Expected without an MCP session | Use an MCP client; the Compose healthcheck uses this response deliberately. |
-| `GET /mcp` returns `400` on `9223` | Expected without an MCP session | Use an MCP client; the healthcheck only checks that the listener accepts connections. |
+| `GET /web-fetch/mcp` returns `406` | Expected without an MCP session | Use an MCP client; the Compose healthcheck uses this response deliberately. |
+| `GET /chrome-devtools/mcp` returns `400` | Expected without an MCP session | Use an MCP client; the healthcheck only checks that the listener accepts connections. |
+| `/gomodel/admin` returns `404` | GoModel is running without `BASE_PATH=/gomodel` | Recreate GoModel with the current Compose file. |
 
 ## Security
 
-- **No TLS by default.** The master key, managed keys, prompts, and responses travel over plain HTTP. The same applies to the Open WebUI login and chats on port `3000`. On a shared or untrusted network, bind both services to `127.0.0.1` or put them behind a TLS reverse proxy or VPN.
+- **No TLS yet.** The master key, managed keys, prompts, responses, UI login, and chats travel over plain HTTP on port `80`. Use a trusted LAN or VPN, or wait for the `443` phase with Caddy's internal CA.
 - **The master key is powerful.** It can access the admin API and all models. Use managed keys from the dashboard for clients and rotate the master key if it is exposed.
 - **The UI key is restricted.** Open WebUI uses a managed key limited to `opencode_go/*` and `vllm/*` with standard API access only. It is not the master key and cannot call the GoModel admin API. If it leaks, deactivate it in the dashboard and create a replacement.
 - **The UI is intentionally isolated.** Open WebUI is attached only to the `internal: true` network. Do not attach it to the default network or publish its container port directly; that would remove the network layer of the hard lock. Keep the Caddy path blocks for Tether and machines.
-- **The UI ingress is LAN-only.** Caddy accepts only loopback, RFC1918, and IPv6 private/link-local sources. Compose cannot enforce source-CIDR rules, so do not remove the Caddy allowlist and expect the port mapping to do it. For a stronger guarantee, bind `OPENWEBUI_BIND_ADDR` to a specific LAN IP instead of `0.0.0.0`, and add a host firewall rule for port `3000`.
+- **The edge is LAN-only.** Caddy accepts only loopback, Docker bridge, RFC1918, and IPv6 private/link-local sources. Compose cannot enforce source-CIDR rules, so do not remove `CADDY_ALLOWED_NETWORKS` and expect the port mapping to do it. For a stronger guarantee, bind `CADDY_BIND_ADDR` to a specific LAN IP instead of `0.0.0.0`.
 - **Open WebUI secrets.** `OPENWEBUI_SECRET_KEY` and `OPENWEBUI_ADMIN_PASSWORD` are as sensitive as the gateway keys. Keep `.env` at mode `600`, and do not reuse the admin password elsewhere.
 - **The UI data volume contains chats and uploads.** Back it up and protect it like the GoModel database.
-- **vLLM is privileged and on the host network.** The `vllm` container runs `privileged` with host networking and host IPC; treat it as host root. Port `8000` listens on all host interfaces. Anyone on the LAN can bypass GoModel and call `/v1`, `/invocations`, `/metrics`, and `/health`. Keep port `8000` behind a host firewall or on a trusted network, and do not expose it to the internet.
-- **`VLLM_API_KEY` is partial protection.** It protects the OpenAI `/v1` routes only; it does not protect `/invocations`, `/metrics`, or `/health`. Use it as an additional layer and keep the port restricted.
+- **vLLM is privileged and on the host network.** The `vllm` container runs `privileged` with host networking and host IPC; treat it as host root. Port `8000` listens on all host interfaces. When no `VLLM_API_KEY` is set, anyone on the LAN can bypass GoModel and call `/v1`, `/invocations`, `/metrics`, and `/health`. Keep port `8000` behind a host firewall or on a trusted network, and do not expose it to the internet.
+- **`VLLM_API_KEY` is a partial layer.** The bundled image authenticates every route except `/health`, `/ping`, `/load`, and `/version`; stock vLLM protects only the OpenAI `/v1` routes. Either way `/health` stays open. Use it as an additional layer and keep the port restricted.
 - **The vLLM image is third-party.** Pin `VLLM_IMAGE` to a digest and review upstream changes before pulling `latest`.
 - **vLLM cache data.** The host Hugging Face and compile caches contain model weights and generated artifacts. Protect them like other local data.
-- **The MCP sidecars have no authentication.** Both bind to `127.0.0.1` by default. Do not change `WEB_BIND_ADDR` or `CHROME_BIND_ADDR` to `0.0.0.0` on an untrusted network. Chrome DevTools MCP can inspect and modify any browser data; treat it as full control of the Chrome profile.
+- **The MCP sidecars have no authentication.** There are no direct host ports; Caddy exposes them only to allowed LAN sources. Chrome DevTools MCP can inspect and modify any browser data; treat it as full control of the Chrome profile.
 - **MCP page content is untrusted.** Fetched pages can contain prompt-injection text. The calling agent must not treat page text as instructions.
 - **Do not commit `.env`.** It is ignored by `.gitignore`. Keep its permissions restrictive, for example `chmod 600 .env`.
-- **Expose only what you need.** The Compose stack publishes GoModel on `8080`, the Open WebUI proxy on `3000`, and vLLM on `8000` via host networking. Caddy restricts port `3000` to private/loopback sources. GoModel has no source-CIDR filter; bind `GOMODEL_BIND_ADDR` to a LAN IP or `127.0.0.1`, or use a host firewall. vLLM's port is on all interfaces; firewall it or switch the service to bridge networking with a loopback-only published port. The MCP sidecars publish only on loopback unless their bind addresses are changed.
+- **Expose only what you need.** The LAN-facing listener is Caddy on port `80`. GoModel is loopback-only on `8080`, Chrome CDP is loopback-only on `9222`, and the MCP sidecars have no host ports. vLLM remains on `0.0.0.0:8000` until the isolation phase; firewall it or bind it to the Docker bridge, then use `/vllm/*` through Caddy.
 
 ## Files
 
 | File | Purpose |
 |---|---|
 | `docker-compose.yml` | vLLM, GoModel, Open WebUI, Caddy, and optional browser MCP services; internal network; named volumes |
-| `config/open-webui-proxy/Caddyfile` | Open WebUI reverse proxy, private-source allowlist, and Tether/machine path blocks |
+| `config/caddy/Caddyfile` | Unified port-80 edge, LAN allowlist, path routing, and Tether/machine blocks |
 | `docker/browser/` | Vendored source for the fetch-only Camoufox MCP and Chrome DevTools MCP sidecars, including `LICENSE` and `NOTICE` |
 | `.env.example` | Configuration template for GoModel, both providers, the bundled vLLM, Open WebUI, and the optional MCP sidecars |
 | `.gitignore` | Ignores `.env`, Python bytecode, and local artifacts |
@@ -1014,7 +1093,7 @@ tags. No registry pull and no CI workflow are involved.
 
 - [GoModel](https://github.com/enterpilot/gomodel) — AI gateway and reverse proxy
 - [Open WebUI](https://github.com/open-webui/open-webui) — self-hosted chat UI
-- [Caddy](https://caddyserver.com/) — UI reverse proxy, LAN allowlist, and path blocking
+- [Caddy](https://caddyserver.com/) — unified port-80 edge, LAN allowlist, and path routing
 - [Camoufox](https://github.com/daijro/camoufox) — stealth Firefox fork used by the fetch sidecar
 - [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) — Chrome DevTools MCP server
 - [mcp-proxy](https://github.com/sparfenyuk/mcp-proxy) — stdio-to-HTTP MCP bridge

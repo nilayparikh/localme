@@ -63,13 +63,16 @@ mkdir -p "$HOME/.local/share/spark-chrome"
 docker compose --profile browser up -d web-fetch chrome-devtools
 ```
 
-Endpoints:
+Through the stack, Caddy is the only LAN entry point:
 
-- Web MCP: `http://127.0.0.1:8420/mcp`
-- Chrome MCP: `http://127.0.0.1:9223/mcp`
-- Chrome CDP: `http://127.0.0.1:9222`
+- Web MCP: `http://<host>/web-fetch/mcp`
+- Chrome MCP: `http://<host>/chrome-devtools/mcp`
+- Chrome CDP: `http://127.0.0.1:9222` (loopback only)
 
-Neither MCP endpoint has authentication. Keep both bound to loopback.
+The sidecars have no direct host ports in Compose. The container ports shown
+above are for standalone `docker run` use and for Caddy's internal upstreams.
+Neither MCP endpoint has authentication; Caddy limits access to allowed LAN
+sources.
 
 ## License
 
