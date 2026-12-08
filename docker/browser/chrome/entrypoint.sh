@@ -1,5 +1,5 @@
 #!/bin/bash
-# ── CodeFreedom Chrome Entrypoint ─────────────────────────────────────
+# ── Chrome DevTools MCP Entrypoint ────────────────────────────────────
 # Supervises three processes inside the container:
 #
 #   1. chrome-devtools-mcp (stdio MCP) — proxied over HTTP by mcp-proxy

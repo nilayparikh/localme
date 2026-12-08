@@ -1,5 +1,5 @@
-# ── CodeFreedom Chrome Browser Image (Headless + MCP) ──────────────────
-# Self-contained Chrome tool for codefreedom — provides both:
+# ── Chrome DevTools MCP Image (Headless + CDP) ─────────────────────────
+# Self-contained Chrome DevTools tool that provides both:
 #   • CDP debug port (9222) for direct Chrome DevTools / Puppeteer
 #   • HTTP MCP server (9223) for Claude Code / coding agents
 #
@@ -26,9 +26,9 @@
 #   • Healthcheck via CDP /json/version endpoint
 #   • Minimal attack surface — no DBus, no PulseAudio, no X11, no sudo
 #
-# For anti-bot / stealth / headed browsing, use the 'web' tool
-# (docker/web — Camoufox MCP server) instead. Chrome here is a plain
-# automation target: simple, fast, and quiet.
+# For anti-bot / stealth / headed browsing, use the web-fetch sidecar
+# (docker/browser/web — Camoufox MCP server) instead. Chrome here is a
+# plain automation target: simple, fast, and quiet.
 #
 # @platform  Ubuntu
 # @version   v1.0.0
@@ -36,18 +36,18 @@
 #
 # Base: ubuntu:24.04 LTS (multi-arch)
 #
-# Build from docker/codefreedom:
+# Build from docker/browser:
 #   docker build --build-arg IMAGE_VERSION=1.0.0 \
-#     -t spark-codefreedom-chrome:local \
-#     -f chrome/Dockerfile.Chrome .
+#     -t spark-chrome-devtools:local \
+#     -f chrome/Dockerfile .
 #
 # Run:
-#   docker run -d --name codefreedom-chrome \
+#   docker run -d --name chrome-devtools \
 #     -p 127.0.0.1:9222:9220 \
 #     -p 127.0.0.1:9223:9223 \
 #     --shm-size=512m \
-#     -v ~/.codefreedom/spark-chrome:/data/chrome \
-#     spark-codefreedom-chrome:local
+#     -v ~/.local/share/spark-chrome:/data/chrome \
+#     spark-chrome-devtools:local
 #
 # CDP connect:  devtools://devtools/bundled/inspector.html?ws=127.0.0.1:9222
 # MCP connect:  http://127.0.0.1:9223/mcp
@@ -60,14 +60,14 @@ FROM ubuntu:24.04
 
 ARG IMAGE_VERSION
 
-LABEL org.opencontainers.image.title="CodeFreedom - Chrome Browser (Headless + MCP)" \
+LABEL org.opencontainers.image.title="Chrome DevTools MCP (Headless + CDP)" \
       org.opencontainers.image.description="Self-contained Chrome tool: headless browser on CDP 9222 + MCP server on 9223. Use the 'web' tool (Camoufox) for stealth / anti-bot browsing." \
       org.opencontainers.image.version="v${IMAGE_VERSION}" \
       org.opencontainers.image.vendor="nilayparikh" \
       org.opencontainers.image.authors="Nilay Parikh" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      com.codefreedom.platform="Chrome" \
-      com.codefreedom.arch="linux/arm64,linux/amd64"
+      com.spark.platform="Chrome" \
+      com.spark.arch="linux/arm64,linux/amd64"
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -146,7 +146,7 @@ RUN set -eux; \
 
 # 4. Chrome wrapper — launches Chrome in headless mode with quiet flags.
 #     In headless mode we DO want --no-sandbox (we run as a non-root
-#     codefreedom user) and --disable-gpu (no display server).
+#     browser user) and --disable-gpu (no display server).
 #     stderr is filtered to drop noisy, harmless warnings (xkbcomp,
 #     GCM, Vulkan) so the container log stays clean.
 #     Stale SingletonLock / SingletonCookie / SingletonSocket symlinks
@@ -200,21 +200,26 @@ curl -sf http://127.0.0.1:${CHROME_DEBUG_PORT:-9222}/json/version > /dev/null 2>
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
   CMD /usr/local/bin/chrome-healthcheck
 
-# 6. Non-root user — codefreedom (uid 1000). Chrome runs as a non-root
+# 6. Non-root user — browser (uid 1000). Chrome runs as a non-root
 #    user for defence in depth. The --no-sandbox flag is still needed
 #    because Chrome requires kernel sandboxing features unavailable in
-#    Docker, but the browser process itself runs as codefreedom.
-ARG USERNAME=codefreedom
+#    Docker, but the browser process itself runs as browser.
+ARG USERNAME=browser
 ARG USER_UID=1000
 ARG USER_GID=1000
 
 RUN set -eux; \
-    group_name="$(getent group "${USER_GID}" | cut -d: -f1 || true)"; \
-    if [ -z "${group_name}" ]; then \
-        group_name="${USERNAME}"; \
-        groupadd --gid "${USER_GID}" "${group_name}"; \
+    existing_user="$(getent passwd "${USER_UID}" | cut -d: -f1 || true)"; \
+    if [ -n "${existing_user}" ]; then \
+        usermod -l "${USERNAME}" "${existing_user}"; \
+        usermod -d "/home/${USERNAME}" -m "${USERNAME}"; \
+    else \
+        useradd --uid "${USER_UID}" -m -s /bin/bash "${USERNAME}"; \
     fi; \
-    useradd --non-unique --uid "${USER_UID}" --gid "${group_name}" -m -s /bin/bash "${USERNAME}"; \
+    existing_group="$(getent group "${USER_GID}" | cut -d: -f1 || true)"; \
+    if [ -n "${existing_group}" ] && [ "${existing_group}" != "${USERNAME}" ]; then \
+        groupmod -n "${USERNAME}" "${existing_group}"; \
+    fi; \
     mkdir -p /data && chown "${USER_UID}:${USER_GID}" /data
 
 # 7. Environment
@@ -230,11 +235,11 @@ EXPOSE 9220 9223
 VOLUME ["/data/chrome"]
 
 # 10. Copy license and entrypoint (supervises Chrome + mcp-proxy)
-COPY LICENSE NOTICE /usr/share/doc/codefreedom/
+COPY LICENSE NOTICE /usr/share/doc/browser/
 COPY --chmod=755 chrome/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 # 11. Switch to non-root user
-USER codefreedom
+USER browser
 
 # 12. Default command
 WORKDIR /data

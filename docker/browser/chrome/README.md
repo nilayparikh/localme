@@ -1,4 +1,4 @@
-# docker/chrome
+# chrome-devtools image
 
 Headless Google Chrome container for browser automation via the Chrome
 DevTools Protocol (CDP), with a self-contained MCP endpoint.
@@ -18,24 +18,24 @@ Runs plain headless Chrome in a minimal Ubuntu 24.04 container:
   `SingletonSocket` from previous container runs
 
 For stealth / anti-bot / headed browsing, use the
-[web tool](../web/README.md) instead.
+[web-fetch sidecar](../web/README.md) instead.
 
 ## Files
 
 | File | Description |
 | --- | --- |
-| `Dockerfile.Chrome` | Multi-arch Dockerfile (amd64 + arm64) |
+| `Dockerfile` | Multi-arch Dockerfile (amd64 + arm64) |
 | `entrypoint.sh` | Supervises Chrome, `mcp-proxy`, and the socat CDP forwarder |
 | `README.md` | This document |
 
 ## Build
 
-From `docker/codefreedom`:
+From `docker/browser`:
 
 ```bash
 docker build --build-arg IMAGE_VERSION=1.0.0 \
-  -t spark-codefreedom-chrome:local \
-  -f chrome/Dockerfile.Chrome .
+  -t spark-chrome-devtools:local \
+  -f chrome/Dockerfile .
 ```
 
 `chrome-devtools-mcp@1.1.1` and `mcp-proxy@6.5.1` are installed at build time.
@@ -45,12 +45,12 @@ does not run `npx` or download packages at container start.
 ## Run
 
 ```bash
-docker run -d --name codefreedom-chrome \
+docker run -d --name chrome-devtools \
   -p 127.0.0.1:9222:9220 \
   -p 127.0.0.1:9223:9223 \
   --shm-size=512m \
-  -v "$HOME/.codefreedom/spark-chrome:/data/chrome" \
-  spark-codefreedom-chrome:local
+  -v "$HOME/.local/share/spark-chrome:/data/chrome" \
+  spark-chrome-devtools:local
 ```
 
 Port mapping:
@@ -62,7 +62,7 @@ Port mapping:
 
 ## Profile ownership
 
-Chrome runs as UID `1000` (`codefreedom`). The host profile directory must be
+Chrome runs as UID `1000` (`browser`). The host profile directory must be
 writable by UID 1000, or Chrome exits with:
 
 ```text
@@ -72,8 +72,8 @@ Failed to create a ProcessSingleton
 Create and check it before first start:
 
 ```bash
-mkdir -p "$HOME/.codefreedom/spark-chrome"
-stat -c '%u:%g' "$HOME/.codefreedom/spark-chrome"
+mkdir -p "$HOME/.local/share/spark-chrome"
+stat -c '%u:%g' "$HOME/.local/share/spark-chrome"
 ```
 
 If the host user is not UID 1000, adjust ownership explicitly.

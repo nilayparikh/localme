@@ -21,7 +21,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_USER_DATA_DIR = "/userdata"
 
 # Persisted browser properties file
-BROWSER_PROPS_FILE = Path(DEFAULT_USER_DATA_DIR) / "codefreedom-camoufox-props.json"
+BROWSER_PROPS_FILE = Path(DEFAULT_USER_DATA_DIR) / "web-fetch-props.json"
 
 
 def _get_default_viewport() -> tuple[int, int]:

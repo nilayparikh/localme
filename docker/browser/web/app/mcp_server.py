@@ -1,4 +1,4 @@
-"""MCP server for CodeFreedom Camoufox — lightweight web_fetch.
+"""MCP server for Camoufox Web Fetch — lightweight web_fetch.
 
 One MCP tool:
   • web_fetch(url) — page fetch through Camoufox by default
@@ -27,13 +27,13 @@ from logger import get_logger
 log = get_logger(__name__)
 
 _INSTRUCTIONS = (
-    "CodeFreedom Camoufox — stealth browser for page fetches. "
+    "Camoufox Web Fetch — stealth browser for page fetches. "
     "ONE TOOL: web_fetch(url) — loads pages through Camoufox by default. "
     "Pass use_browser=False only when a fast plain-HTTP fetch is wanted. "
     "Passes Cloudflare, CreepJS, BrowserScan, Pixelscan via Camoufox."
 )
 
-mcp = FastMCP("codefreedom-camoufox", instructions=_INSTRUCTIONS)
+mcp = FastMCP("web-fetch", instructions=_INSTRUCTIONS)
 
 _dispatch: Callable[[dict], Coroutine[Any, Any, dict]] | None = None
 _lock: asyncio.Lock | None = None

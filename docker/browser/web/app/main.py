@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # pylint: disable=global-statement,broad-exception-caught,protected-access
 """
-CodeFreedom Camoufox — Stealth browser with MCP-only server (Streamable HTTP).
+Camoufox Web Fetch — Stealth browser with MCP-only server (Streamable HTTP).
 
 Endpoints:
     POST/GET /mcp  — MCP Streamable HTTP (web_fetch)
@@ -327,7 +327,7 @@ mcp_http_app.add_route(
 )
 
 app = FastAPI(
-    title="CodeFreedom Camoufox",
+    title="Camoufox Web Fetch",
     version="0.1.0",
     lifespan=mcp_http_app.lifespan,
     redirect_slashes=False,
@@ -337,7 +337,7 @@ app.mount("/", mcp_http_app)
 
 async def main() -> None:
     global browser
-    log.info("Starting CodeFreedom Camoufox browser...")
+    log.info("Starting Camoufox Web Fetch browser...")
     browser = Browser()
     await browser.start()
     log.info("Browser ready")

@@ -8,7 +8,7 @@ Docker Compose stack that runs **GoModel** on port `8080` as the reverse proxy /
 It also runs **Open WebUI** on port `3000` as a bundled chat UI that is hard-locked to GoModel: every chat goes through the gateway, and the UI cannot add or reach another model provider. vLLM runs as part of the stack on the host network and is managed by Compose.
 
 Two optional, independent browser MCP sidecars are vendored in this repository:
-**`codefreedom-web`** (`web_fetch`) and **`codefreedom-chrome`** (Chrome
+**`web-fetch`** (`web_fetch`) and **`chrome-devtools`** (Chrome
 DevTools MCP). They are not connected to GoModel, Open WebUI, or Caddy.
 
 ## Scope
@@ -20,12 +20,12 @@ DevTools MCP). They are not connected to GoModel, Open WebUI, or Caddy.
 | Bundled vLLM container serving Qwen3.8-Flash-Next-FP4-Local | Additional upstream providers (OpenAI, Gemini, Ollama, OpenRouter, etc.) |
 | Open WebUI container on port `3000` | A reverse proxy for GoModel inference or TLS termination |
 | Caddy sidecar that publishes the UI to loopback/LAN sources | Redis or PostgreSQL |
-| Optional `codefreedom-web` fetch-only MCP sidecar | Web search (`web_search`, search engines, parsers) |
-| Optional `codefreedom-chrome` Chrome DevTools MCP sidecar | Authentication or TLS on the MCP endpoints |
+| Optional `web-fetch` fetch-only MCP sidecar | Web search (`web_search`, search engines, parsers) |
+| Optional `chrome-devtools` Chrome DevTools MCP sidecar | Authentication or TLS on the MCP endpoints |
 | `.env` plus per-service runtime config under `config/` | `config.yaml` |
 | Dashboard keys and usage persistence | Caddy proxying for vLLM or MCP |
 | Open WebUI data persistence | |
-| Vendored MCP container source for future CI builds | |
+| Vendored MCP container source built locally | |
 
 The only extra proxy is a small Caddy sidecar that publishes Open WebUI to loopback and private-network sources. GoModel remains the inference reverse proxy. Caddy does not proxy vLLM or the MCP sidecars.
 
@@ -69,14 +69,14 @@ the internal network, cannot reach it.
 The optional MCP sidecars are separate from the inference path:
 
 ```text
-MCP client ──► 127.0.0.1:8420/mcp ──► codefreedom-web (Camoufox)
-MCP client ──► 127.0.0.1:9223/mcp ──► codefreedom-chrome (Chrome DevTools MCP)
+MCP client ──► 127.0.0.1:8420/mcp ──► web-fetch (Camoufox)
+MCP client ──► 127.0.0.1:9223/mcp ──► chrome-devtools (Chrome DevTools MCP)
 MCP client ──► 127.0.0.1:9222      ──► Chrome CDP (direct)
 ```
 
 They join the Compose default network but are not attached to
 `gomodel_internal`, and Caddy does not front them. Their build source lives
-under `docker/codefreedom/`; per-service runtime config lives under `config/`.
+under `docker/browser/`; per-service runtime config lives under `config/`.
 
 Compose cannot filter a published port by source CIDR. It can only bind the port
 to a host interface (`127.0.0.1`, a LAN IP, or `0.0.0.0`). The private-source
@@ -90,7 +90,7 @@ allowlist is therefore enforced by Caddy, not by the Compose port mapping.
 - Ports `8080` (GoModel), `3000` (Open WebUI), and `8000` (vLLM) free on the host
 - Optional sidecars: ports `8420` (web MCP), `9222` (Chrome CDP), and `9223` (Chrome MCP) free on the host
 - About 18 GB for the vLLM image, 100 GB for the model cache, a few GB for compile caches, and 2 GB for Open WebUI
-- Sidecar resources: about 2 GB RAM for `codefreedom-web` and 512 MB shared memory for `codefreedom-chrome`
+- Sidecar resources: about 2 GB RAM for `web-fetch` and 512 MB shared memory for `chrome-devtools`
 - An OpenCode Go API key (optional if you only use local vLLM)
 - `curl`; `jq` is optional but used in the examples
 - A modern browser for the Open WebUI interface
@@ -161,14 +161,14 @@ Open WebUI does **not** receive `GOMODEL_MASTER_KEY`, `OPENCODE_GO_API_KEY`, or
 
 | Variable | Required | What to put there |
 |---|---|---|
-| `CODEFREEDOM_WEB_IMAGE` | No | Image for the fetch sidecar. Defaults to `spark-codefreedom-web:local` (built from `docker/codefreedom/web/`). |
-| `CODEFREEDOM_WEB_BIND_ADDR` | No | Host interface for the web MCP port. Defaults to `127.0.0.1`. |
-| `CODEFREEDOM_WEB_PORT` | No | Host port for the web MCP endpoint. Defaults to `8420`. |
-| `CODEFREEDOM_CHROME_IMAGE` | No | Image for the Chrome sidecar. Defaults to `spark-codefreedom-chrome:local` (built from `docker/codefreedom/chrome/`). |
-| `CODEFREEDOM_CHROME_BIND_ADDR` | No | Host interface for the CDP and MCP ports. Defaults to `127.0.0.1`. |
-| `CODEFREEDOM_CHROME_CDP_PORT` | No | Host CDP port. Defaults to `9222`; maps to container socat port `9220`. |
-| `CODEFREEDOM_CHROME_MCP_PORT` | No | Host MCP port. Defaults to `9223`. |
-| `CODEFREEDOM_CHROME_PROFILE` | No | Host directory for Chrome's persistent profile. Defaults to `$HOME/.codefreedom/spark-chrome`; must be writable by UID 1000. |
+| `WEB_IMAGE` | No | Image for the fetch sidecar. Defaults to `spark-web-fetch:local` (built from `docker/browser/web/`). |
+| `WEB_BIND_ADDR` | No | Host interface for the web MCP port. Defaults to `127.0.0.1`. |
+| `WEB_PORT` | No | Host port for the web MCP endpoint. Defaults to `8420`. |
+| `CHROME_IMAGE` | No | Image for the Chrome sidecar. Defaults to `spark-chrome-devtools:local` (built from `docker/browser/chrome/`). |
+| `CHROME_BIND_ADDR` | No | Host interface for the CDP and MCP ports. Defaults to `127.0.0.1`. |
+| `CHROME_CDP_PORT` | No | Host CDP port. Defaults to `9222`; maps to container socat port `9220`. |
+| `CHROME_MCP_PORT` | No | Host MCP port. Defaults to `9223`. |
+| `CHROME_PROFILE` | No | Host directory for Chrome's persistent profile. Defaults to `$HOME/.local/share/spark-chrome`; must be writable by UID 1000. |
 
 Runtime config files that are bind-mounted into containers live under
 `config/<compose-service>/`. The only one today is
@@ -340,11 +340,11 @@ OPENCODE_GO_API_KEY='sk-example#value'
 12. Optional: start the browser MCP sidecars:
 
     ```bash
-    mkdir -p "$HOME/.codefreedom/spark-chrome"
+    mkdir -p "$HOME/.local/share/spark-chrome"
 
-    docker compose --profile browser build codefreedom-web codefreedom-chrome
-    docker compose --profile browser up -d codefreedom-web codefreedom-chrome
-    docker compose ps codefreedom-web codefreedom-chrome
+    docker compose --profile browser build web-fetch chrome-devtools
+    docker compose --profile browser up -d web-fetch chrome-devtools
+    docker compose ps web-fetch chrome-devtools
     ```
 
     `docker compose up -d` does not start them because they are gated behind
@@ -584,9 +584,9 @@ integration, and no shared network with the UI.
 
 | Service | Endpoint | Purpose |
 |---|---|---|
-| `codefreedom-web` | `http://127.0.0.1:8420/mcp` | Fetch page text with Camoufox |
-| `codefreedom-chrome` | `http://127.0.0.1:9223/mcp` | Chrome DevTools MCP (29 tools) |
-| `codefreedom-chrome` | `http://127.0.0.1:9222` | Chrome CDP for Playwright/Puppeteer |
+| `web-fetch` | `http://127.0.0.1:8420/mcp` | Fetch page text with Camoufox |
+| `chrome-devtools` | `http://127.0.0.1:9223/mcp` | Chrome DevTools MCP (29 tools) |
+| `chrome-devtools` | `http://127.0.0.1:9222` | Chrome CDP for Playwright/Puppeteer |
 
 Both services are profile-gated. The default `docker compose up -d` does not
 build or start them.
@@ -594,22 +594,23 @@ build or start them.
 ### Build and start
 
 ```bash
-mkdir -p "$HOME/.codefreedom/spark-chrome"
+mkdir -p "$HOME/.local/share/spark-chrome"
 
-docker compose --profile browser build codefreedom-web codefreedom-chrome
-docker compose --profile browser up -d codefreedom-web codefreedom-chrome
-docker compose ps codefreedom-web codefreedom-chrome
+docker compose --profile browser build web-fetch chrome-devtools
+docker compose --profile browser up -d web-fetch chrome-devtools
+docker compose ps web-fetch chrome-devtools
 ```
 
-The images are built locally from the vendored source by default. After the
-next-phase CI workflow publishes images, set `CODEFREEDOM_WEB_IMAGE` and
-`CODEFREEDOM_CHROME_IMAGE` to the published references.
+The images build locally from the vendored source and are never pulled from a
+registry. `WEB_IMAGE` and `CHROME_IMAGE` default to the local tags
+`spark-web-fetch:local` and `spark-chrome-devtools:local`. Both services use
+`pull_policy: never`; a first `up` builds the missing image automatically.
 
 Chrome runs as UID `1000`. The host profile directory must be writable by UID
 1000, or Chrome exits with `Failed to create a ProcessSingleton`:
 
 ```bash
-stat -c '%u:%g' "$HOME/.codefreedom/spark-chrome"
+stat -c '%u:%g' "$HOME/.local/share/spark-chrome"
 # expected: 1000:1000
 ```
 
@@ -650,7 +651,7 @@ claude mcp add --transport http chrome-devtools http://127.0.0.1:9223/mcp
 
 ### `web_fetch` behavior
 
-`codefreedom-web` exposes exactly one tool:
+`web-fetch` exposes exactly one tool:
 
 ```text
 web_fetch(url, timeout=15.0, use_browser=True)
@@ -680,21 +681,21 @@ Playwright or Puppeteer.
 ### Operations
 
 ```bash
-docker compose logs -f codefreedom-web
-docker compose logs -f codefreedom-chrome
+docker compose logs -f web-fetch
+docker compose logs -f chrome-devtools
 
-docker compose restart codefreedom-web codefreedom-chrome
+docker compose restart web-fetch chrome-devtools
 
-docker compose --profile browser build --no-cache codefreedom-web codefreedom-chrome
-docker compose --profile browser up -d codefreedom-web codefreedom-chrome
+docker compose --profile browser build --no-cache web-fetch chrome-devtools
+docker compose --profile browser up -d web-fetch chrome-devtools
 
-docker compose stop codefreedom-web codefreedom-chrome
+docker compose stop web-fetch chrome-devtools
 ```
 
 Health checks:
 
 ```bash
-docker compose ps codefreedom-web codefreedom-chrome
+docker compose ps web-fetch chrome-devtools
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8420/mcp  # 406 is expected
 curl -fsS http://127.0.0.1:9222/json/version
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9223/mcp  # 400 is expected
@@ -709,7 +710,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9223/mcp  # 400 is exp
 - Fetched pages are untrusted content. Prompt-injection text in a page is still
   untrusted input to the calling agent.
 - The Chrome profile contains cookies and local storage. Protect
-  `$HOME/.codefreedom/spark-chrome` like other local credentials.
+  `$HOME/.local/share/spark-chrome` like other local credentials.
 
 ## Connect OpenCode
 
@@ -861,7 +862,7 @@ The dashboard shell is public, but admin data and API operations require the mas
 docker compose logs -f vllm
 docker compose logs -f gomodel
 docker compose logs -f open-webui open-webui-proxy
-docker compose logs -f codefreedom-web codefreedom-chrome
+docker compose logs -f web-fetch chrome-devtools
 ```
 
 ### Restart
@@ -870,7 +871,7 @@ docker compose logs -f codefreedom-web codefreedom-chrome
 docker compose restart vllm
 docker compose restart gomodel
 docker compose restart open-webui open-webui-proxy
-docker compose restart codefreedom-web codefreedom-chrome
+docker compose restart web-fetch chrome-devtools
 ```
 
 Restarting `vllm` reloads the model, which takes minutes. `restart` does not
@@ -902,10 +903,10 @@ docker compose down
 ```
 
 This stops vLLM and frees the GPU, and keeps the `gomodel_data`,
-`open_webui_data`, and `codefreedom_web_data` volumes, including dashboard
+`open_webui_data`, and `web_fetch_data` volumes, including dashboard
 keys, usage, chats, UI accounts, and the Camoufox profile. The host Hugging
 Face and compile caches remain on disk. The Chrome profile is a host bind
-mount at `$HOME/.codefreedom/spark-chrome` by default.
+mount at `$HOME/.local/share/spark-chrome` by default.
 
 To delete all data as well:
 
@@ -970,9 +971,9 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 | `502 Bad Gateway` from Caddy | Open WebUI is still starting or unhealthy | Wait for `docker compose ps` to show healthy, then check `docker compose logs open-webui`. |
 | `403 Forbidden` from Caddy | The client source address is not in `OPENWEBUI_ALLOWED_NETWORKS` | Connect from the LAN/loopback, add the source CIDR to `OPENWEBUI_ALLOWED_NETWORKS`, or use a tunnel that presents a private/loopback source. Recreate `open-webui-proxy`. |
 | Open WebUI model request returns `403` | The managed key does not allow that model or admin API | The UI key is limited to `opencode_go/*` and `vllm/*` with standard access. |
-| `codefreedom-web` is unhealthy | The MCP server is still starting, or port `8420` is in use | Startup takes about 20–30 seconds. Check `docker compose logs codefreedom-web`; change `CODEFREEDOM_WEB_PORT` if the host port is taken. |
-| Chrome exits with `Failed to create a ProcessSingleton` | The host profile directory is not writable by UID 1000 | `mkdir -p "$HOME/.codefreedom/spark-chrome"` and `chown` it to `1000:1000` if needed. |
-| Chrome MCP on `9223` is unreachable | Chrome or `mcp-proxy` failed to start, or the port is already in use | Check `docker compose logs codefreedom-chrome` and `docker compose ps codefreedom-chrome`; change `CODEFREEDOM_CHROME_MCP_PORT` if needed. |
+| `web-fetch` is unhealthy | The MCP server is still starting, or port `8420` is in use | Startup takes about 20–30 seconds. Check `docker compose logs web-fetch`; change `WEB_PORT` if the host port is taken. |
+| Chrome exits with `Failed to create a ProcessSingleton` | The host profile directory is not writable by UID 1000 | `mkdir -p "$HOME/.local/share/spark-chrome"` and `chown` it to `1000:1000` if needed. |
+| Chrome MCP on `9223` is unreachable | Chrome or `mcp-proxy` failed to start, or the port is already in use | Check `docker compose logs chrome-devtools` and `docker compose ps chrome-devtools`; change `CHROME_MCP_PORT` if needed. |
 | `web_fetch` returns `HTTP fetch blocked or empty` | Plain HTTP was requested with `use_browser: false` and the site rejected it | Retry with `use_browser: true` (the default). |
 | `GET /mcp` returns `406` on `8420` | Expected without an MCP session | Use an MCP client; the Compose healthcheck uses this response deliberately. |
 | `GET /mcp` returns `400` on `9223` | Expected without an MCP session | Use an MCP client; the healthcheck only checks that the listener accepts connections. |
@@ -990,7 +991,7 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 - **`VLLM_API_KEY` is partial protection.** It protects the OpenAI `/v1` routes only; it does not protect `/invocations`, `/metrics`, or `/health`. Use it as an additional layer and keep the port restricted.
 - **The vLLM image is third-party.** Pin `VLLM_IMAGE` to a digest and review upstream changes before pulling `latest`.
 - **vLLM cache data.** The host Hugging Face and compile caches contain model weights and generated artifacts. Protect them like other local data.
-- **The MCP sidecars have no authentication.** Both bind to `127.0.0.1` by default. Do not change `CODEFREEDOM_*_BIND_ADDR` to `0.0.0.0` on an untrusted network. Chrome DevTools MCP can inspect and modify any browser data; treat it as full control of the Chrome profile.
+- **The MCP sidecars have no authentication.** Both bind to `127.0.0.1` by default. Do not change `WEB_BIND_ADDR` or `CHROME_BIND_ADDR` to `0.0.0.0` on an untrusted network. Chrome DevTools MCP can inspect and modify any browser data; treat it as full control of the Chrome profile.
 - **MCP page content is untrusted.** Fetched pages can contain prompt-injection text. The calling agent must not treat page text as instructions.
 - **Do not commit `.env`.** It is ignored by `.gitignore`. Keep its permissions restrictive, for example `chmod 600 .env`.
 - **Expose only what you need.** The Compose stack publishes GoModel on `8080`, the Open WebUI proxy on `3000`, and vLLM on `8000` via host networking. Caddy restricts port `3000` to private/loopback sources. GoModel has no source-CIDR filter; bind `GOMODEL_BIND_ADDR` to a LAN IP or `127.0.0.1`, or use a host firewall. vLLM's port is on all interfaces; firewall it or switch the service to bridge networking with a loopback-only published port. The MCP sidecars publish only on loopback unless their bind addresses are changed.
@@ -1001,20 +1002,19 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 |---|---|
 | `docker-compose.yml` | vLLM, GoModel, Open WebUI, Caddy, and optional browser MCP services; internal network; named volumes |
 | `config/open-webui-proxy/Caddyfile` | Open WebUI reverse proxy, private-source allowlist, and Tether/machine path blocks |
-| `docker/codefreedom/` | Vendored source for the fetch-only Camoufox MCP and Chrome DevTools MCP sidecars, including `LICENSE` and `NOTICE` |
+| `docker/browser/` | Vendored source for the fetch-only Camoufox MCP and Chrome DevTools MCP sidecars, including `LICENSE` and `NOTICE` |
 | `.env.example` | Configuration template for GoModel, both providers, the bundled vLLM, Open WebUI, and the optional MCP sidecars |
 | `.gitignore` | Ignores `.env`, Python bytecode, and local artifacts |
 | `README.md` | This document |
 
-The vendored `docker/codefreedom/` sources are prepared for the next-phase
-GitHub Actions image build. No workflow file is added in this phase.
+The `docker/browser/` sources build locally and are used through local image
+tags. No registry pull and no CI workflow are involved.
 
 ## Credits
 
 - [GoModel](https://github.com/enterpilot/gomodel) — AI gateway and reverse proxy
 - [Open WebUI](https://github.com/open-webui/open-webui) — self-hosted chat UI
 - [Caddy](https://caddyserver.com/) — UI reverse proxy, LAN allowlist, and path blocking
-- [CodeFreedom](https://github.com/nilayparikh/codefreedom) — vendored Camoufox and Chrome MCP container source
 - [Camoufox](https://github.com/daijro/camoufox) — stealth Firefox fork used by the fetch sidecar
 - [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) — Chrome DevTools MCP server
 - [mcp-proxy](https://github.com/sparfenyuk/mcp-proxy) — stdio-to-HTTP MCP bridge

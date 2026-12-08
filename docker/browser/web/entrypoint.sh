@@ -1,11 +1,11 @@
 #!/bin/bash
-# ── CodeFreedom Camoufox Entrypoint ──────────────────────────────────────
+# ── Camoufox Web Fetch Entrypoint ──────────────────────────────────────
 # Starts Xvfb, Openbox, x11vnc, noVNC, and the Python HTTP/MCP server.
 # Supports --script mode (pipe YAML via stdin, get JSON on stdout, exit).
 
 set -e
 
-# Determine target user: PUID/PGID env vars, or default codefreedom (1000)
+# Determine target user: PUID/PGID env vars, or default browser (1000)
 TARGET_UID="${PUID:-1000}"
 TARGET_GID="${PGID:-$TARGET_UID}"
 
@@ -28,8 +28,8 @@ _fix_perms() {
     fi
 
     # Browser home dir — camoufox cache lives here
-    if [ -d /home/codefreedom ]; then
-        chown -R "$TARGET_UID:$TARGET_GID" /home/codefreedom 2>/dev/null || true
+    if [ -d /home/browser ]; then
+        chown -R "$TARGET_UID:$TARGET_GID" /home/browser 2>/dev/null || true
     fi
 }
 
@@ -38,11 +38,11 @@ _fix_perms
 # Drop privileges — re-exec as target user unless already non-root
 if [ "$(id -u)" = "0" ]; then
     exec gosu "$TARGET_UID:$TARGET_GID" \
-        env HOME=/home/codefreedom "$0" "$@"
+        env HOME=/home/browser "$0" "$@"
 fi
 
 # Ensure HOME is set for non-root users without passwd entry
-export HOME="${HOME:-/home/codefreedom}"
+export HOME="${HOME:-/home/browser}"
 
 PIDS=()
 

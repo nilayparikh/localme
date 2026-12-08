@@ -254,19 +254,21 @@ services:
 
   # Optional browser MCP sidecars. Profile-gated so the default inference
   # stack is unchanged. Both endpoints are loopback-only and have no auth.
-  codefreedom-web:
+  # Images are built locally and never pulled from a registry.
+  web-fetch:
     profiles: ["browser"]
-    image: ${CODEFREEDOM_WEB_IMAGE:-spark-codefreedom-web:local}
+    image: ${WEB_IMAGE:-spark-web-fetch:local}
+    pull_policy: never
     build:
-      context: ./docker/codefreedom
-      dockerfile: web/Dockerfile.Web
+      context: ./docker/browser
+      dockerfile: web/Dockerfile
     restart: unless-stopped
     ports:
-      - "${CODEFREEDOM_WEB_BIND_ADDR:-127.0.0.1}:${CODEFREEDOM_WEB_PORT:-8420}:8420"
+      - "${WEB_BIND_ADDR:-127.0.0.1}:${WEB_PORT:-8420}:8420"
     environment:
       TZ: ${TZ:-UTC}
     volumes:
-      - codefreedom_web_data:/userdata
+      - web_fetch_data:/userdata
     shm_size: "192m"
     mem_limit: 2g
     memswap_limit: 2g
@@ -283,17 +285,18 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  codefreedom-chrome:
+  chrome-devtools:
     profiles: ["browser"]
-    image: ${CODEFREEDOM_CHROME_IMAGE:-spark-codefreedom-chrome:local}
+    image: ${CHROME_IMAGE:-spark-chrome-devtools:local}
+    pull_policy: never
     build:
-      context: ./docker/codefreedom
-      dockerfile: chrome/Dockerfile.Chrome
+      context: ./docker/browser
+      dockerfile: chrome/Dockerfile
     restart: unless-stopped
     ports:
       # CDP goes through socat inside the container: host 9222 -> 9220.
-      - "${CODEFREEDOM_CHROME_BIND_ADDR:-127.0.0.1}:${CODEFREEDOM_CHROME_CDP_PORT:-9222}:9220"
-      - "${CODEFREEDOM_CHROME_BIND_ADDR:-127.0.0.1}:${CODEFREEDOM_CHROME_MCP_PORT:-9223}:9223"
+      - "${CHROME_BIND_ADDR:-127.0.0.1}:${CHROME_CDP_PORT:-9222}:9220"
+      - "${CHROME_BIND_ADDR:-127.0.0.1}:${CHROME_MCP_PORT:-9223}:9223"
     environment:
       TZ: ${TZ:-UTC}
       CHROME_DEBUG_PORT: "9222"
@@ -302,7 +305,7 @@ services:
       MCP_PATH: "/mcp"
       CHROME_DATA_DIR: "/data/chrome"
     volumes:
-      - ${CODEFREEDOM_CHROME_PROFILE:-${HOME}/.codefreedom/spark-chrome}:/data/chrome
+      - ${CHROME_PROFILE:-${HOME}/.local/share/spark-chrome}:/data/chrome
     shm_size: "512m"
     healthcheck:
       # MCP answers 400 to a plain GET; a successful connection is enough.
@@ -320,7 +323,7 @@ services:
 volumes:
   gomodel_data:
   open_webui_data:
-  codefreedom_web_data:
+  web_fetch_data:
 
 networks:
   gomodel_internal:

@@ -1,16 +1,9 @@
-# CodeFreedom browser sidecars
+# Browser MCP sidecars
 
-Vendored source for the two optional browser MCP containers used by this
-stack. This directory is a focused subset of the upstream CodeFreedom
-repository; it is not the full CodeFreedom application.
+Source for the two optional browser MCP containers used by this stack.
 
-## Provenance
-
-- Upstream: <https://github.com/nilayparikh/codefreedom>
-- Commit: `b67fadbb7198b9e361cc8f2875ac829dcbb884a9`
-- Upstream images tested: `docker.io/nilayparikh/codefreedom:web-v1.0.0`,
-  `docker.io/nilayparikh/codefreedom:chrome-v1.0.0`
-- License: Apache-2.0 (see `LICENSE` and `NOTICE`)
+The images are built locally from this directory and are not pulled from a
+registry. License: Apache-2.0 (see `LICENSE` and `NOTICE`).
 
 ## Local modifications
 
@@ -21,8 +14,7 @@ repository; it is not the full CodeFreedom application.
   explicit `use_browser: false`.
 - Removed search engines, parser registries, search cooldown, and periodic
   search-driven browser restarts.
-- Pinned all Python packages in `requirements.txt` to the versions validated in
-  the upstream `web-v1.0.0` image.
+- Pinned all Python packages in `requirements.txt` to validated versions.
 - Added `policies.default.json` as a fallback for Camoufox builds that no longer
   ship `distribution/policies.json`; the extension installer merges the
   extension settings into it.
@@ -44,28 +36,31 @@ Both images use this directory as the Docker build context so `LICENSE` and
 `NOTICE` can be copied into the images.
 
 ```bash
-cd docker/codefreedom
+cd docker/browser
 
 docker build \
-  -t spark-codefreedom-web:local \
-  -f web/Dockerfile.Web .
+  -t spark-web-fetch:local \
+  -f web/Dockerfile .
 
 docker build \
-  -t spark-codefreedom-chrome:local \
-  -f chrome/Dockerfile.Chrome .
+  -t spark-chrome-devtools:local \
+  -f chrome/Dockerfile .
 ```
 
 The images can also be built through Compose:
 
 ```bash
-docker compose --profile browser build codefreedom-web codefreedom-chrome
+docker compose --profile browser build web-fetch chrome-devtools
 ```
+
+Both services set `pull_policy: never`. A first `up` builds the missing local
+image from this directory; Compose never pulls these tags from a registry.
 
 ## Run through Compose
 
 ```bash
-mkdir -p "$HOME/.codefreedom/spark-chrome"
-docker compose --profile browser up -d codefreedom-web codefreedom-chrome
+mkdir -p "$HOME/.local/share/spark-chrome"
+docker compose --profile browser up -d web-fetch chrome-devtools
 ```
 
 Endpoints:
@@ -79,4 +74,4 @@ Neither MCP endpoint has authentication. Keep both bound to loopback.
 ## License
 
 The vendored source is Apache-2.0. `LICENSE` and `NOTICE` are copied into both
-images under `/usr/share/doc/codefreedom/`.
+images under `/usr/share/doc/browser/`.

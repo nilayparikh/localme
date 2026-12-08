@@ -1,4 +1,4 @@
-# docker/web
+# web-fetch image
 
 Camoufox (Firefox fork) container with an MCP server for stealth page fetching.
 
@@ -24,28 +24,28 @@ intentionally removed from this variant.
 
 | File | Description |
 | --- | --- |
-| `Dockerfile.Web` | Multi-arch Dockerfile (amd64 + arm64) |
+| `Dockerfile` | Multi-arch Dockerfile (amd64 + arm64) |
 | `entrypoint.sh` | Starts Xvfb, Openbox, and the Python MCP server; supports `--script` mode |
 | `requirements.txt` | Pinned Python dependencies |
 | `app/` | Python application (browser, MCP server, extensions) |
 
 ## Build
 
-From `docker/codefreedom`:
+From `docker/browser`:
 
 ```bash
 docker build \
-  -t spark-codefreedom-web:local \
-  -f web/Dockerfile.Web .
+  -t spark-web-fetch:local \
+  -f web/Dockerfile .
 ```
 
 ## Run
 
 ```bash
-docker run -d --name codefreedom-web \
+docker run -d --name web-fetch \
   -p 127.0.0.1:8420:8420 \
-  -v codefreedom_web_data:/userdata \
-  spark-codefreedom-web:local
+  -v web_fetch_data:/userdata \
+  spark-web-fetch:local
 ```
 
 ## MCP server
@@ -82,12 +82,10 @@ Pass `--script` with YAML on stdin for one-shot automated tasks (returns JSON
 on stdout, exits):
 
 ```bash
-docker run --rm spark-codefreedom-web:local --script < task.yaml
+docker run --rm spark-web-fetch:local --script < task.yaml
 ```
 
-## Registry
+## Images
 
-Upstream published images exist at
-`docker.io/nilayparikh/codefreedom:web-v1.0.0`, but this stack builds the
-fetch-only variant from this directory so the published image's `web_search`
-tool is not exposed.
+Build the image locally from this directory. The Compose service uses
+`pull_policy: never` and the local `spark-web-fetch:local` tag.

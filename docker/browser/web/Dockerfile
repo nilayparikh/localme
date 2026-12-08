@@ -1,4 +1,4 @@
-# ── CodeFreedom Camoufox Browser Image (MCP-only) ───────────────────────
+# ── Camoufox Web Fetch Browser Image (MCP-only) ───────────────────────
 # Camoufox (Firefox fork) + Xvfb + PyAutoGUI + MCP server for reliable
 # web automation and data access via standard browser APIs.
 #
@@ -22,16 +22,16 @@
 # @version   v1.0.0
 # @arch      linux/arm64, linux/amd64
 #
-# Build from docker/codefreedom:
+# Build from docker/browser:
 #   docker build \
-#     -t spark-codefreedom-web:local \
-#     -f web/Dockerfile.Web .
+#     -t spark-web-fetch:local \
+#     -f web/Dockerfile .
 #
 # Run:
-#   docker run -d --name codefreedom-web \
+#   docker run -d --name web-fetch \
 #     -p 127.0.0.1:8420:8420 \
-#     -v codefreedom_web_data:/userdata \
-#     spark-codefreedom-web:local
+#     -v web_fetch_data:/userdata \
+#     spark-web-fetch:local
 #
 # ──────────────────────────────────────────────────────────────────────────
 
@@ -41,14 +41,14 @@ FROM python:3.13-slim
 
 ARG IMAGE_VERSION
 
-LABEL org.opencontainers.image.title="CodeFreedom - Camoufox Browser (MCP)" \
+LABEL org.opencontainers.image.title="Camoufox Web Fetch (MCP)" \
       org.opencontainers.image.description="Web automation with Camoufox (Firefox fork) + Xvfb + PyAutoGUI + MCP server for reliable browser-based data access." \
       org.opencontainers.image.version="v${IMAGE_VERSION}" \
       org.opencontainers.image.vendor="nilayparikh" \
       org.opencontainers.image.authors="Nilay Parikh" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      com.codefreedom.platform="Camoufox" \
-      com.codefreedom.arch="linux/arm64,linux/amd64"
+      com.spark.platform="Camoufox" \
+      com.spark.arch="linux/arm64,linux/amd64"
 
 # Patch known vulnerabilities in base image
 # `dist-upgrade` (vs `upgrade`) lets apt handle dependency changes that some
@@ -109,22 +109,22 @@ COPY web/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
 # Create non-root user and directories
-RUN groupadd -g 1000 codefreedom && useradd -u 1000 -g 1000 -m codefreedom
-RUN mkdir -p /app /userdata && chown -R codefreedom:codefreedom /app /userdata
+RUN groupadd -g 1000 browser && useradd -u 1000 -g 1000 -m browser
+RUN mkdir -p /app /userdata && chown -R browser:browser /app /userdata
 
-# Allow codefreedom user to write GeoIP db into camoufox package dir
+# Allow browser user to write GeoIP db into camoufox package dir
 # Use Python to find the actual path (avoids hardcoding Python version)
 RUN CAMOUFOX_DIR=$(python -c "import camoufox; print(camoufox.__path__[0])") && \
-    chown -R codefreedom:codefreedom "$CAMOUFOX_DIR"
+    chown -R browser:browser "$CAMOUFOX_DIR"
 
 # Switch to non-root user for camoufox fetch + extensions
-USER codefreedom
+USER browser
 
 # Download Camoufox browser (writes to ~/.cache/camoufox + GeoIP db)
 RUN python -m camoufox fetch
 
 # Copy app code
-COPY --chown=codefreedom:codefreedom web/app/ /app/
+COPY --chown=browser:browser web/app/ /app/
 
 # Install browser extensions (writes to ~/.cache/camoufox)
 RUN python /app/install_extensions.py
@@ -143,7 +143,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy license and entrypoint (runs as root, drops to target user)
-COPY LICENSE NOTICE /usr/share/doc/codefreedom/
+COPY LICENSE NOTICE /usr/share/doc/browser/
 COPY --chmod=755 web/entrypoint.sh /entrypoint.sh
 
 # Environment variables
