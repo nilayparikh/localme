@@ -1,4 +1,4 @@
-name: spark-llm-proxy
+name: localme
 
 services:
   gomodel:
@@ -278,7 +278,7 @@ services:
   # pulled from a registry.
   web-fetch:
     profiles: ["browser"]
-    image: ${WEB_IMAGE:-spark-web-fetch:local}
+    image: ${WEB_IMAGE:-web-fetch:local}
     pull_policy: never
     build:
       context: ./docker/browser
@@ -306,7 +306,7 @@ services:
 
   chrome-devtools:
     profiles: ["browser"]
-    image: ${CHROME_IMAGE:-spark-chrome-devtools:local}
+    image: ${CHROME_IMAGE:-chrome-devtools:local}
     pull_policy: never
     build:
       context: ./docker/browser
@@ -325,7 +325,7 @@ services:
       MCP_PATH: "/mcp"
       CHROME_DATA_DIR: "/data/chrome"
     volumes:
-      - ${CHROME_PROFILE:-${HOME}/.local/share/spark-chrome}:/data/chrome
+      - ${CHROME_PROFILE:-${HOME}/.local/share/localme-chrome}:/data/chrome
     shm_size: "512m"
     healthcheck:
       # MCP answers 400 to a plain GET; a successful connection is enough.
@@ -342,7 +342,13 @@ services:
 
 volumes:
   gomodel_data:
+  # External: holds Open WebUI chats, uploads, and accounts. Keeping it outside
+  # the Compose lifecycle means `docker compose down -v` cannot delete it.
+  # Create it once on a fresh host before the first `up`:
+  #   docker volume create localme_open_webui_data
   open_webui_data:
+    external: true
+    name: localme_open_webui_data
   web_fetch_data:
   caddy_data:
   caddy_config:

@@ -1,4 +1,4 @@
-# spark-llm-proxy
+# LocalmE
 
 Docker Compose stack with a single LAN entry point on **port `80`**. Caddy fronts **GoModel**, **Open WebUI**, **vLLM**, and both browser MCP sidecars:
 
@@ -216,10 +216,10 @@ Open WebUI does **not** receive `GOMODEL_MASTER_KEY`, `OPENCODE_GO_API_KEY`, or
 
 | Variable | Required | What to put there |
 |---|---|---|
-| `WEB_IMAGE` | No | Image for the fetch sidecar. Defaults to `spark-web-fetch:local` (built from `docker/browser/web/`). |
-| `CHROME_IMAGE` | No | Image for the Chrome sidecar. Defaults to `spark-chrome-devtools:local` (built from `docker/browser/chrome/`). |
+| `WEB_IMAGE` | No | Image for the fetch sidecar. Defaults to `web-fetch:local` (built from `docker/browser/web/`). |
+| `CHROME_IMAGE` | No | Image for the Chrome sidecar. Defaults to `chrome-devtools:local` (built from `docker/browser/chrome/`). |
 | `CHROME_CDP_PORT` | No | Loopback CDP port. Defaults to `9222`; maps to container socat port `9220`. |
-| `CHROME_PROFILE` | No | Host directory for Chrome's persistent profile. Defaults to `$HOME/.local/share/spark-chrome`; must be writable by UID 1000. |
+| `CHROME_PROFILE` | No | Host directory for Chrome's persistent profile. Defaults to `$HOME/.local/share/localme-chrome`; must be writable by UID 1000. |
 
 The MCP endpoints themselves have no host ports. Use:
 `http://<host>/web-fetch/mcp` and `http://<host>/chrome-devtools/mcp`.
@@ -353,9 +353,11 @@ OPENCODE_GO_API_KEY='sk-example#value'
    `OPENWEBUI_ADMIN_PASSWORD`; quote it in `.env` if it contains `#`, `$`, or
    spaces.
 
-9. Start the full stack:
+9. Start the full stack. On a fresh host, create the external Open WebUI
+   volume once first (`docker compose down -v` can then never delete it):
 
    ```bash
+   docker volume create localme_open_webui_data
    docker compose up -d
    docker compose ps
    ```
@@ -396,7 +398,7 @@ OPENCODE_GO_API_KEY='sk-example#value'
 12. Optional: start the browser MCP sidecars:
 
     ```bash
-    mkdir -p "$HOME/.local/share/spark-chrome"
+    mkdir -p "$HOME/.local/share/localme-chrome"
 
     docker compose --profile browser build web-fetch chrome-devtools
     docker compose --profile browser up -d web-fetch chrome-devtools
@@ -635,8 +637,13 @@ The connection must return to `http://gomodel:8080/gomodel/v1` after the restart
 
 ### Data and limits
 
-- Open WebUI data is stored in `open_webui_data` at `/app/backend/data`
-  (SQLite database, chats, uploads, and the embedding cache).
+- Open WebUI data is stored in the external volume
+  `localme_open_webui_data` at `/app/backend/data` (SQLite database,
+  chats, uploads, and embedding cache). Because it is declared
+  `external: true`, `docker compose down -v` does not delete it. On a fresh
+  host, create it once with
+  `docker volume create localme_open_webui_data` before the first
+  `docker compose up`. See [Backup and restore](#backup-and-restore).
 - The admin account is created only when the database has no users. Changing
   `OPENWEBUI_ADMIN_PASSWORD` later does not update an existing admin.
 - The UI has no internet access by design. Features that require external
@@ -663,7 +670,7 @@ profile-gated. The default `docker compose up -d` does not build or start them.
 ### Build and start
 
 ```bash
-mkdir -p "$HOME/.local/share/spark-chrome"
+mkdir -p "$HOME/.local/share/localme-chrome"
 
 docker compose --profile browser build web-fetch chrome-devtools
 docker compose --profile browser up -d web-fetch chrome-devtools
@@ -672,14 +679,14 @@ docker compose ps web-fetch chrome-devtools
 
 The images build locally from the vendored source and are never pulled from a
 registry. `WEB_IMAGE` and `CHROME_IMAGE` default to the local tags
-`spark-web-fetch:local` and `spark-chrome-devtools:local`. Both services use
+`web-fetch:local` and `chrome-devtools:local`. Both services use
 `pull_policy: never`; a first `up` builds the missing image automatically.
 
 Chrome runs as UID `1000`. The host profile directory must be writable by UID
 1000, or Chrome exits with `Failed to create a ProcessSingleton`:
 
 ```bash
-stat -c '%u:%g' "$HOME/.local/share/spark-chrome"
+stat -c '%u:%g' "$HOME/.local/share/localme-chrome"
 # expected: 1000:1000
 ```
 
@@ -782,7 +789,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/chrome-devtools/mcp  #
 - Fetched pages are untrusted content. Prompt-injection text in a page is still
   untrusted input to the calling agent.
 - The Chrome profile contains cookies and local storage. Protect
-  `$HOME/.local/share/spark-chrome` like other local credentials.
+  `$HOME/.local/share/localme-chrome` like other local credentials.
 
 ## Connect OpenCode
 
@@ -803,7 +810,7 @@ OpenCode V2 uses a custom provider that points at GoModel's OpenAI-compatible en
      "$schema": "https://opencode.ai/config.json",
      "providers": {
        "gomodel": {
-         "name": "Spark GoModel",
+         "name": "LocalmE GoModel",
          "env": ["GOMODEL_API_KEY"],
          "package": "@opencode/ai/providers/openai-compatible",
          "settings": {
@@ -984,34 +991,77 @@ This stops vLLM and frees the GPU, and keeps the `gomodel_data`,
 volumes, including dashboard keys, usage, chats, UI accounts, the Camoufox
 profile, and future TLS state. The host Hugging Face and compile caches remain
 on disk. The Chrome profile is a host bind mount at
-`$HOME/.local/share/spark-chrome` by default.
+`$HOME/.local/share/localme-chrome` by default.
 
-To delete all data as well:
+To delete the remaining data as well:
 
 ```bash
 docker compose down -v
 ```
 
-### Backup the data volumes
-
-Stop the container first so SQLite is not writing during the copy:
+`open_webui_data` is external, so `down -v` skips it (Compose prints a
+warning). To delete Open WebUI chats and accounts too, remove it explicitly:
 
 ```bash
-docker compose stop gomodel open-webui
-docker run --rm \
-  -v spark-llm-proxy_gomodel_data:/data \
-  -v "$PWD":/backup \
-  alpine tar czf /backup/gomodel-data.tgz -C /data .
-docker run --rm \
-  -v spark-llm-proxy_open_webui_data:/data \
-  -v "$PWD":/backup \
-  alpine tar czf /backup/openwebui-data.tgz -C /data .
-docker compose start gomodel open-webui
+docker volume rm localme_open_webui_data
 ```
 
-Restore by stopping the containers and extracting the archives back into the
-volumes. Stop `open-webui` before restoring its volume; the Caddy proxy can stay
-up.
+### Backup and restore
+
+`open_webui_data` survives `down -v`, but not `docker volume prune`, disk
+failure, or a host rebuild. Dump it regularly.
+
+Dump (brief Open WebUI downtime keeps SQLite consistent):
+
+```bash
+docker compose stop open-webui
+mkdir -p backups
+docker run --rm \
+  -v localme_open_webui_data:/data:ro \
+  -v "$PWD/backups":/backup \
+  alpine tar czf /backup/openwebui-$(date +%Y%m%d-%H%M).tgz -C /data .
+docker compose start open-webui
+```
+
+The archive is the whole volume (~274 MB here, mostly regenerable embedding
+and whisper caches). For only the irreplaceable data, archive
+`webui.db webui.db-wal webui.db-shm uploads vector_db` instead of `.`.
+
+Restore (replaces the current volume contents):
+
+```bash
+docker compose stop open-webui
+docker run --rm \
+  -v localme_open_webui_data:/data \
+  -v "$PWD/backups":/backup \
+  alpine sh -c 'rm -rf /data/* /data/.[!.]*; tar xzf /backup/openwebui-YYYYmmdd-HHMM.tgz -C /data'
+docker compose start open-webui
+```
+
+Verify an archive without touching the live volume:
+
+```bash
+docker volume create openwebui-restore-test
+docker run --rm -v openwebui-restore-test:/data -v "$PWD/backups":/backup \
+  alpine tar xzf /backup/openwebui-YYYYmmdd-HHMM.tgz -C /data
+docker run --rm -v openwebui-restore-test:/data alpine ls -la /data
+docker volume rm openwebui-restore-test
+```
+
+Expected: `webui.db`, `uploads/`, `vector_db/`, and `cache/`.
+
+The other data volumes (`gomodel_data`, `web_fetch_data`, `caddy_data`,
+`caddy_config`) are still managed by Compose. Back up GoModel the same way if
+dashboard keys and usage matter:
+
+```bash
+docker compose stop gomodel
+docker run --rm \
+  -v localme_gomodel_data:/data:ro \
+  -v "$PWD/backups":/backup \
+  alpine tar czf /backup/gomodel-$(date +%Y%m%d-%H%M).tgz -C /data .
+docker compose start gomodel
+```
 
 The vLLM caches are host bind mounts, not named volumes. The Hugging Face cache
 (`$HOME/.cache/huggingface` by default) contains the model weights; back it up
@@ -1050,7 +1100,7 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 | Connection closed with no response | The client source is not in `CADDY_ALLOWED_NETWORKS` | Connect from the LAN/loopback, add the source CIDR to `CADDY_ALLOWED_NETWORKS`, or use a tunnel that presents a private/loopback source. Recreate `caddy`. |
 | Open WebUI model request returns `403` | The managed key does not allow that model or admin API | The UI key is limited to `opencode_go/*` and `vllm/*` with standard access. |
 | `web-fetch` is unhealthy | The MCP server is still starting | Startup takes about 20–30 seconds. Check `docker compose logs web-fetch` and `docker compose ps web-fetch`. |
-| Chrome exits with `Failed to create a ProcessSingleton` | The host profile directory is not writable by UID 1000 | `mkdir -p "$HOME/.local/share/spark-chrome"` and `chown` it to `1000:1000` if needed. |
+| Chrome exits with `Failed to create a ProcessSingleton` | The host profile directory is not writable by UID 1000 | `mkdir -p "$HOME/.local/share/localme-chrome"` and `chown` it to `1000:1000` if needed. |
 | Chrome MCP path is unreachable | Chrome or `mcp-proxy` failed to start, or the profile is not running | Check `docker compose logs chrome-devtools` and use `http://<host>/chrome-devtools/mcp`. |
 | `web_fetch` returns `HTTP fetch blocked or empty` | Plain HTTP was requested with `use_browser: false` and the site rejected it | Retry with `use_browser: true` (the default). |
 | `GET /web-fetch/mcp` returns `406` | Expected without an MCP session | Use an MCP client; the Compose healthcheck uses this response deliberately. |

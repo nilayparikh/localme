@@ -38,7 +38,7 @@
 #
 # Build from docker/browser:
 #   docker build --build-arg IMAGE_VERSION=1.0.0 \
-#     -t spark-chrome-devtools:local \
+#     -t chrome-devtools:local \
 #     -f chrome/Dockerfile .
 #
 # Run:
@@ -46,8 +46,8 @@
 #     -p 127.0.0.1:9222:9220 \
 #     -p 127.0.0.1:9223:9223 \
 #     --shm-size=512m \
-#     -v ~/.local/share/spark-chrome:/data/chrome \
-#     spark-chrome-devtools:local
+#     -v ~/.local/share/localme-chrome:/data/chrome \
+#     chrome-devtools:local
 #
 # CDP connect:  devtools://devtools/bundled/inspector.html?ws=127.0.0.1:9222
 # MCP connect:  http://127.0.0.1:9223/mcp
@@ -66,8 +66,8 @@ LABEL org.opencontainers.image.title="Chrome DevTools MCP (Headless + CDP)" \
       org.opencontainers.image.vendor="nilayparikh" \
       org.opencontainers.image.authors="Nilay Parikh" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      com.spark.platform="Chrome" \
-      com.spark.arch="linux/arm64,linux/amd64"
+      com.localme.platform="Chrome" \
+      com.localme.arch="linux/arm64,linux/amd64"
 
 ENV DEBIAN_FRONTEND=noninteractive
 

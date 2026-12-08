@@ -39,11 +39,11 @@ Both images use this directory as the Docker build context so `LICENSE` and
 cd docker/browser
 
 docker build \
-  -t spark-web-fetch:local \
+  -t web-fetch:local \
   -f web/Dockerfile .
 
 docker build \
-  -t spark-chrome-devtools:local \
+  -t chrome-devtools:local \
   -f chrome/Dockerfile .
 ```
 
@@ -59,7 +59,7 @@ image from this directory; Compose never pulls these tags from a registry.
 ## Run through Compose
 
 ```bash
-mkdir -p "$HOME/.local/share/spark-chrome"
+mkdir -p "$HOME/.local/share/localme-chrome"
 docker compose --profile browser up -d web-fetch chrome-devtools
 ```
 

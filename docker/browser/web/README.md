@@ -35,7 +35,7 @@ From `docker/browser`:
 
 ```bash
 docker build \
-  -t spark-web-fetch:local \
+  -t web-fetch:local \
   -f web/Dockerfile .
 ```
 
@@ -45,7 +45,7 @@ docker build \
 docker run -d --name web-fetch \
   -p 127.0.0.1:8420:8420 \
   -v web_fetch_data:/userdata \
-  spark-web-fetch:local
+  web-fetch:local
 ```
 
 ## MCP server
@@ -82,10 +82,10 @@ Pass `--script` with YAML on stdin for one-shot automated tasks (returns JSON
 on stdout, exits):
 
 ```bash
-docker run --rm spark-web-fetch:local --script < task.yaml
+docker run --rm web-fetch:local --script < task.yaml
 ```
 
 ## Images
 
 Build the image locally from this directory. The Compose service uses
-`pull_policy: never` and the local `spark-web-fetch:local` tag.
+`pull_policy: never` and the local `web-fetch:local` tag.

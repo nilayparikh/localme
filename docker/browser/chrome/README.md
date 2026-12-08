@@ -34,7 +34,7 @@ From `docker/browser`:
 
 ```bash
 docker build --build-arg IMAGE_VERSION=1.0.0 \
-  -t spark-chrome-devtools:local \
+  -t chrome-devtools:local \
   -f chrome/Dockerfile .
 ```
 
@@ -49,8 +49,8 @@ docker run -d --name chrome-devtools \
   -p 127.0.0.1:9222:9220 \
   -p 127.0.0.1:9223:9223 \
   --shm-size=512m \
-  -v "$HOME/.local/share/spark-chrome:/data/chrome" \
-  spark-chrome-devtools:local
+  -v "$HOME/.local/share/localme-chrome:/data/chrome" \
+  chrome-devtools:local
 ```
 
 Port mapping:
@@ -72,8 +72,8 @@ Failed to create a ProcessSingleton
 Create and check it before first start:
 
 ```bash
-mkdir -p "$HOME/.local/share/spark-chrome"
-stat -c '%u:%g' "$HOME/.local/share/spark-chrome"
+mkdir -p "$HOME/.local/share/localme-chrome"
+stat -c '%u:%g' "$HOME/.local/share/localme-chrome"
 ```
 
 If the host user is not UID 1000, adjust ownership explicitly.

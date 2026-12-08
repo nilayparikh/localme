@@ -24,14 +24,14 @@
 #
 # Build from docker/browser:
 #   docker build \
-#     -t spark-web-fetch:local \
+#     -t web-fetch:local \
 #     -f web/Dockerfile .
 #
 # Run:
 #   docker run -d --name web-fetch \
 #     -p 127.0.0.1:8420:8420 \
 #     -v web_fetch_data:/userdata \
-#     spark-web-fetch:local
+#     web-fetch:local
 #
 # ──────────────────────────────────────────────────────────────────────────
 
@@ -47,8 +47,8 @@ LABEL org.opencontainers.image.title="Camoufox Web Fetch (MCP)" \
       org.opencontainers.image.vendor="nilayparikh" \
       org.opencontainers.image.authors="Nilay Parikh" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      com.spark.platform="Camoufox" \
-      com.spark.arch="linux/arm64,linux/amd64"
+      com.localme.platform="Camoufox" \
+      com.localme.arch="linux/arm64,linux/amd64"
 
 # Patch known vulnerabilities in base image
 # `dist-upgrade` (vs `upgrade`) lets apt handle dependency changes that some
