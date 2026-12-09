@@ -199,10 +199,12 @@ All values go in **`.env`** at the repository root. Never commit `.env`.
 
 | Variable | Required | What to put there |
 |---|---|---|
-| `OPENCODE_GO_API_KEY` | Yes, for cloud | Your OpenCode Go key. Leave blank to disable the cloud provider. |
+| `OPENCODE_API_KEY` | Yes, for cloud | Your OpenCode key. Compose maps it to the `OPENCODE_GO_API_KEY` name that GoModel's native provider expects. Leave blank to disable the cloud provider. |
 | `OPENCODE_GO_MODELS` | No | Comma-separated list of the cloud models you want to expose, for example `glm-5.3,glm-5.4,qwen3.8-flash`. Only these models are served; any other cloud model returns `404 model_not_found`. Leave blank to discover everything the upstream exposes. |
 | `OPENCODE_GO_MODELS_MODE` | No | How the list combines with discovery. The Compose default is `allowlist`, which makes the list authoritative. `fallback` and `merge` are also accepted by GoModel. |
 | `OPENCODE_GO_BASE_URL` | No | Defaults to `https://opencode.ai/zen/go/v1`. Only change it if you need a different endpoint. |
+
+Existing `.env` files that still use `OPENCODE_GO_API_KEY` keep working: Compose falls back to that name when `OPENCODE_API_KEY` is unset. Rename it when convenient.
 
 ### vLLM (local)
 
@@ -252,7 +254,7 @@ curl -s http://127.0.0.1/vllm/v1/models | jq -r '.data[].id'
 | `OPENWEBUI_ADMIN_PASSWORD` | Yes | Strong password for that admin. Quote it in `.env` if it contains `#`, `$`, or spaces. |
 | `OPENWEBUI_ADMIN_NAME` | No | Display name for the admin. Defaults to `Admin`. |
 
-Open WebUI does **not** receive `GOMODEL_MASTER_KEY`, `OPENCODE_GO_API_KEY`, or
+Open WebUI does **not** receive `GOMODEL_MASTER_KEY`, `OPENCODE_API_KEY`, or
 `VLLM_API_KEY`. It gets only the restricted managed key.
 
 ### Docling Serve
@@ -313,7 +315,7 @@ are configured entirely through the variables above.
 Quote `.env` values that contain spaces, `#`, or `$`. For example:
 
 ```dotenv
-OPENCODE_GO_API_KEY='sk-example#value'
+OPENCODE_API_KEY='sk-example#value'
 ```
 
 ## Quick start
@@ -327,10 +329,10 @@ OPENCODE_GO_API_KEY='sk-example#value'
 
    Paste the generated value into `GOMODEL_MASTER_KEY` in `.env`.
 
-2. Set your OpenCode Go key in `.env`:
+2. Set your OpenCode key in `.env`:
 
    ```dotenv
-   OPENCODE_GO_API_KEY=sk-...
+   OPENCODE_API_KEY=sk-...
    ```
 
 3. Confirm the local vLLM values in `.env`:
@@ -821,7 +823,7 @@ copy only the models you want into `.env`):
 
 ```bash
 curl -s https://opencode.ai/zen/go/v1/models \
-  -H "x-api-key: $OPENCODE_GO_API_KEY" | jq -r '.data[].id'
+  -H "x-api-key: $OPENCODE_API_KEY" | jq -r '.data[].id'
 ```
 
 Some upstream models may still be disabled for the workspace or hosted in a
@@ -1324,7 +1326,8 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 |---|---|---|
 | `401 Unauthorized` | Missing or wrong key, or wrong header | Use `Authorization: Bearer <key>` or `x-api-key: <key>`. Confirm the key in `.env` or the dashboard. |
 | `503 model registry not ready: no models have been loaded yet` | GoModel is still starting, or no provider is reachable | Wait a few seconds and retry. Check `docker compose logs gomodel` for provider errors. |
-| `/gomodel/v1/models` has no `opencode_go/...` entries | `OPENCODE_GO_API_KEY` is blank or invalid | Set a valid key in `.env`, then `docker compose up -d --force-recreate gomodel`. |
+| `/gomodel/v1/models` has no `opencode_go/...` entries | `OPENCODE_API_KEY` is blank or invalid | Set a valid key in `.env`, then `docker compose up -d --force-recreate gomodel`. |
+| Upstream returns `403 Workspace access denied` | The key's workspace has no Go access, or the model is not enabled for it | Verify the Go subscription and enabled models in the OpenCode Console, and use a key from that workspace. |
 | `/gomodel/v1/models` has no `vllm/...` entries | vLLM is unreachable, or `VLLM_BASE_URL`/`VLLM_MODEL` is blank | Check `docker compose ps vllm`, test `curl http://127.0.0.1:8000/v1/models`, check `.env`, then recreate GoModel. |
 | Local chat fails but the model is listed | GoModel can list the model before vLLM is ready, or the model ID does not match | Wait for vLLM to finish loading, then retry. Confirm `VLLM_MODEL` matches the vLLM `/v1/models` ID exactly. |
 | `connection refused` to vLLM | vLLM is stopped, crashed, or did not bind port `8000` | Check `docker compose logs vllm` and `ss -ltnp \| grep ':8000'`. Restart with `docker compose up -d vllm`. |

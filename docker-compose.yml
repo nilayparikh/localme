@@ -26,8 +26,10 @@ services:
       # collision with Open WebUI and keeps the edge path-based.
       BASE_PATH: /gomodel
 
-      # OpenCode Go (cloud). A blank key disables the provider.
-      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY:-}
+      # OpenCode Go (cloud). This stack exposes one OPENCODE_API_KEY; map it
+      # to the variable GoModel's native provider expects. A blank key
+      # disables the provider. The fallback keeps older .env files working.
+      OPENCODE_GO_API_KEY: ${OPENCODE_API_KEY:-${OPENCODE_GO_API_KEY:-}}
       OPENCODE_GO_MODELS: ${OPENCODE_GO_MODELS:-}
       # Allowlist mode makes OPENCODE_GO_MODELS authoritative: models outside
       # the list are refused with 404 model_not_found.
