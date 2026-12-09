@@ -2,7 +2,7 @@ beautifulsoup4==4.15.0
 browserforge==1.2.4
 camoufox[geoip]==0.4.11
 fastapi==0.137.0
-fastmcp==3.4.2
+fastmcp==3.4.10
 mcp==1.27.2
 Pillow==12.2.0
 playwright==1.60.0
