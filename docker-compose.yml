@@ -28,12 +28,16 @@ services:
 
       # OpenCode Go (cloud). This stack exposes one OPENCODE_API_KEY; map it
       # to the variable GoModel's native provider expects. A blank key
-      # disables the provider. The fallback keeps older .env files working.
+      # disables both the chat and embedding providers. The fallback keeps
+      # older .env files working.
       OPENCODE_GO_API_KEY: ${OPENCODE_API_KEY:-${OPENCODE_GO_API_KEY:-}}
-      OPENCODE_GO_MODELS: ${OPENCODE_GO_MODELS:-}
-      # Allowlist mode makes OPENCODE_GO_MODELS authoritative: models outside
-      # the list are refused with 404 model_not_found.
-      OPENCODE_GO_MODELS_MODE: ${OPENCODE_GO_MODELS_MODE:-allowlist}
+      # Models OpenCode serves only on its Anthropic-native /messages route.
+      # GoModel's built-in list is only qwen3.7-max; the override keeps that
+      # model and adds the messages-only models in the cloud allowlist.
+      OPENCODE_GO_MESSAGES_MODELS: ${OPENCODE_GO_MESSAGES_MODELS:-qwen3.7-max,qwen3.8-flash,qwen4-max,qwen3.8-max}
+      # The cloud model allowlist, its prices, and the embedding model live
+      # in config/gomodel/config.yaml. Do not pass OPENCODE_GO_MODELS here:
+      # an env list replaces the YAML list and drops its metadata.
 
       # Local vLLM. A blank base URL disables the provider. The model list
       # and its `chat` mode live in config/gomodel/config.yaml and expand
@@ -52,8 +56,9 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - gomodel_data:/app/data
-      # Model metadata (vLLM category) and the audio request-logging
-      # policy. Env vars still win over anything in this file.
+      # Model allowlists, catalog metadata and pricing (OpenCode Go, the
+      # embedding model, and vLLM), plus the audio request-logging policy.
+      # Env vars still win over anything in this file.
       - ./config/gomodel/config.yaml:/app/config/config.yaml:ro
     networks:
       - default

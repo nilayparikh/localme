@@ -87,7 +87,8 @@ links and its UI keep working under the prefix.
 
 GoModel selects the upstream from the model ID prefix:
 
-- `opencode_go/<model-id>` → OpenCode Go
+- `opencode_go/<model-id>` → OpenCode Go chat
+- `opencode_embed/<model-id>` → OpenCode Go embeddings
 - `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local` → local vLLM
 
 GoModel also accepts the unqualified upstream ID, but the qualified form is what `/gomodel/v1/models` returns and is what this README uses.
@@ -199,10 +200,14 @@ All values go in **`.env`** at the repository root. Never commit `.env`.
 
 | Variable | Required | What to put there |
 |---|---|---|
-| `OPENCODE_API_KEY` | Yes, for cloud | Your OpenCode key. Compose maps it to the `OPENCODE_GO_API_KEY` name that GoModel's native provider expects. Leave blank to disable the cloud provider. |
-| `OPENCODE_GO_MODELS` | No | Comma-separated list of the cloud models you want to expose, for example `glm-5.3,glm-5.4,qwen3.8-flash`. Only these models are served; any other cloud model returns `404 model_not_found`. Leave blank to discover everything the upstream exposes. |
-| `OPENCODE_GO_MODELS_MODE` | No | How the list combines with discovery. The Compose default is `allowlist`, which makes the list authoritative. `fallback` and `merge` are also accepted by GoModel. |
+| `OPENCODE_API_KEY` | Yes, for cloud | Your OpenCode key. Compose maps it to the `OPENCODE_GO_API_KEY` name that GoModel's native provider expects. Leave blank to disable the cloud provider and its embedding model. |
+| `OPENCODE_GO_MESSAGES_MODELS` | No | Comma-separated IDs that OpenCode serves only on its Anthropic-native `/messages` route. Compose defaults to `qwen3.7-max,qwen3.8-flash,qwen4-max,qwen3.8-max`. |
 | `OPENCODE_GO_BASE_URL` | No | Defaults to `https://opencode.ai/zen/go/v1`. Only change it if you need a different endpoint. |
+
+The cloud allowlist, model names, context limits, and prices live in
+`config/gomodel/config.yaml` (`opencode_go`), not in `.env`. An
+`OPENCODE_GO_MODELS` environment list would replace that YAML list and drop
+its metadata, so Compose no longer passes one.
 
 Existing `.env` files that still use `OPENCODE_GO_API_KEY` keep working: Compose falls back to that name when `OPENCODE_API_KEY` is unset. Rename it when convenient.
 
@@ -248,7 +253,7 @@ curl -s http://127.0.0.1/vllm/v1/models | jq -r '.data[].id'
 
 | Variable | Required | What to put there |
 |---|---|---|
-| `OPENWEBUI_GOMODEL_API_KEY` | Yes | A GoModel **managed key** restricted to `opencode_go/*` and `vllm/*`. Create it after GoModel starts (see [Quick start](#quick-start)). Do not use the master key. |
+| `OPENWEBUI_GOMODEL_API_KEY` | Yes | A GoModel **managed key** restricted to `opencode_go/*`, `opencode_embed/*`, and `vllm/*`. Create it after GoModel starts (see [Quick start](#quick-start)). Do not use the master key. |
 | `OPENWEBUI_SECRET_KEY` | Yes | Random secret for Open WebUI sessions. Generate with `openssl rand -hex 32`. |
 | `OPENWEBUI_ADMIN_EMAIL` | No | Email for the single admin account created on first start. Defaults to `admin@example.com`; set your own. |
 | `OPENWEBUI_ADMIN_PASSWORD` | Yes | Strong password for that admin. Quote it in `.env` if it contains `#`, `$`, or spaces. |
@@ -401,7 +406,7 @@ OPENCODE_API_KEY='sk-example#value'
      -d '{
        "name": "open-webui",
        "description": "Open WebUI (GoModel-only UI)",
-       "allowed_models": ["opencode_go/*", "vllm/*"],
+       "allowed_models": ["opencode_go/*", "opencode_embed/*", "vllm/*"],
        "api_access": ["standard"]
      }' | jq -r '.value'
    ```
@@ -449,10 +454,10 @@ OPENCODE_API_KEY='sk-example#value'
       http://127.0.0.1/v1/models | jq -r '.data[].id'   # same list via the standard alias
     ```
 
-    Expected: one `opencode_go/*` ID per model in `OPENCODE_GO_MODELS`, plus
-    `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`. If `OPENCODE_GO_MODELS` is
-    blank, GoModel lists everything the upstream exposes. See
-    [Model selection](#model-selection-and-allowlists) to choose the list.
+    Expected: one `opencode_go/*` ID per model in the `opencode_go` block,
+    `opencode_embed/qwen3-embedding-8b`, plus
+    `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`. See
+    [Model selection](#model-selection-and-allowlists) to change the list.
 
 11. Open the UI and dashboard:
 
@@ -771,9 +776,10 @@ Authentication is also locked down: `ENABLE_SIGNUP=false`,
 `DEFAULT_USER_ROLE=pending`, and a single admin is created from
 `OPENWEBUI_ADMIN_EMAIL` / `OPENWEBUI_ADMIN_PASSWORD` on first start.
 
-The UI's GoModel credential is a managed key limited to `opencode_go/*` and
-`vllm/*` with standard API access only. It cannot use the GoModel admin API, and
-it does not see providers added later unless they are explicitly allowed.
+The UI's GoModel credential is a managed key limited to `opencode_go/*`,
+`opencode_embed/*`, and `vllm/*` with standard API access only. It cannot use
+the GoModel admin API, and it does not see providers added later unless they are
+explicitly allowed.
 
 ### Why the full image
 
@@ -786,40 +792,70 @@ image tries to download the embedding model and hangs when there is no internet.
 
 You choose the catalog. The stack does not auto-populate it.
 
-`OPENCODE_GO_MODELS` is the list of cloud models served by GoModel. The local
-provider's list lives in `config/gomodel/config.yaml` (the `vllm` block), where
-it can carry the `chat` mode the dashboard needs; it expands from `VLLM_MODEL`,
-so `.env` stays the single source of truth for the ID. When a list is
-non-empty, allowlist mode (the Compose default for the cloud provider and
-GoModel's default for the local one) makes it authoritative:
+Both allowlists live in `config/gomodel/config.yaml`:
+
+- `opencode_go` lists the 11 cloud chat models. Each entry carries the Go
+  catalog display name, context limits, and USD per-million-token prices, so
+  the dashboard and usage accounting match the subscription.
+- `opencode_embed` exposes `qwen3-embedding-8b` through the Go embedding
+  endpoint. The native `opencode_go` provider does not implement embeddings,
+  so this is a separate OpenAI-compatible provider using the same key.
+- `vllm` lists the local model and its `chat` mode; it expands from
+  `VLLM_MODEL`, so `.env` stays the single source of truth for the local ID.
+
+An environment `<PROVIDER>_MODELS` list replaces the YAML list and drops its
+metadata, so Compose deliberately does not pass `OPENCODE_GO_MODELS` or
+`VLLM_MODELS`.
+
+When a list is non-empty, allowlist mode makes it authoritative:
 
 - Only listed models appear in `/gomodel/v1/models` and in Open WebUI.
 - Requests for any other model return HTTP `404` with
   `code: model_not_found`.
-- Add or remove cloud IDs in `.env`; for local models, edit the `vllm` block in
-  `config/gomodel/config.yaml`. Then recreate GoModel:
+- Edit the `opencode_go`, `opencode_embed`, or `vllm` block, then recreate
+  GoModel:
 
   ```bash
   docker compose up -d --force-recreate gomodel
   ```
 
-- The current local setup pins the 15 cloud models enabled in the OpenCode
-  workspace, plus `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`.
+The current setup pins these cloud models:
 
-- The current local setup pins the 15 cloud models enabled in the OpenCode
-  workspace, plus `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`.
+`deepseek-v4-pro`, `deepseek-v4.1-flash`, `glm-5.3-flash`, `glm-5.4`,
+`mimo-v2.6-flash`, `mimo-v2.6-pro`, `muse-ember-1.1-free`, `qwen3.8-flash`,
+`subq-savant-1.4-free`, `qwen4-max`, `qwen3.8-max`, and
+`qwen3-embedding-8b`.
 
-Leaving a list blank disables the allowlist and lets GoModel discover the
-provider's models. For the cloud provider, discovery can be unreliable:
-OpenCode Zen's `/models` endpoint currently returns HTTP `403`
-`Workspace access denied` when called with `Authorization: Bearer`, which is how
-GoModel discovers models. In that case GoModel falls back to a built-in subset
-of 15 cloud models. Chat still works with Bearer auth; only discovery is
-affected.
+#### Cloud pricing
 
-If you leave the cloud list blank and want to know which IDs the upstream
-currently advertises, query it directly with `x-api-key` (this is informational;
-copy only the models you want into `.env`):
+Prices below are the Go subscription rates in USD per million tokens, matching
+`GET https://opencode.ai/zen/go/v1/models` and the metadata in
+`config/gomodel/config.yaml`. DeepSeek cells are **standard / peak**; peak is
+weekdays 01:00-04:00 and 06:00-10:00 UTC.
+
+| Model | Input | Cached input | Output |
+|---|---|---|---|
+| `deepseek-v4-pro` | 0.66 / 1.32 | 0.022 / 0.044 | 1.98 / 3.96 |
+| `deepseek-v4.1-flash` | 0.15 / 0.30 | 0.003 / 0.006 | 0.60 / 1.20 |
+| `glm-5.3-flash` | 0.15 | 0.03 | 0.50 |
+| `glm-5.4` | 1.40 | 0.26 | 4.40 |
+| `mimo-v2.6-flash` | 0.14 | 0.0028 | 0.28 |
+| `mimo-v2.6-pro` | 0.435 | 0.003625 | 0.87 |
+| `muse-ember-1.1-free` | 0 | 0 | 0 |
+| `qwen3.8-flash` | 0.15 | 0.016 | 0.47 |
+| `subq-savant-1.4-free` | 0 | 0 | 0 |
+| `qwen4-max` | 1.50 | 0.075 | 4.50 |
+| `qwen3.8-max` | 2.00 | 0.25 | 6.00 |
+| `qwen3-embedding-8b` | 0.01 | - | 0 |
+
+Cache writes: `qwen3.8-flash` 0.20; `qwen4-max` 1.875 (5m) / 3 (1h);
+`qwen3.8-max` 2.50. Free models are promotional and may change or be
+restricted without notice.
+
+GoModel still calls the upstream `/models` endpoint to enrich configured
+entries. That call can fail with HTTP `403 Workspace access denied` on OpenCode
+Go; the YAML metadata above still applies, so the catalog stays complete. To
+check which IDs the upstream currently advertises:
 
 ```bash
 curl -s https://opencode.ai/zen/go/v1/models \
@@ -1139,6 +1175,21 @@ curl -fsS http://127.0.0.1/gomodel/v1/chat/completions \
   }' | jq
 ```
 
+### Embeddings
+
+The embedding model is served by the separate `opencode_embed` provider:
+
+```bash
+set -a; . ./.env; set +a
+curl -fsS http://127.0.0.1/gomodel/v1/embeddings \
+  -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "opencode_embed/qwen3-embedding-8b",
+    "input": "The quick brown fox jumps over the lazy dog."
+  }' | jq
+```
+
 ### Anthropic-compatible request
 
 ```bash
@@ -1342,9 +1393,9 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 | Dashboard loads but data requests fail | Not logged in, or the master key is wrong | Log in with `GOMODEL_MASTER_KEY`. Admin API calls need `Authorization: Bearer <master-key>`. |
 | `.env` changes have no effect | The container was restarted instead of recreated | Run `docker compose up -d --force-recreate gomodel open-webui caddy`. |
 | Port `8080` already in use | Another service owns the loopback fallback port | Change `GOMODEL_PORT` in `.env`, then recreate GoModel. |
-| Open WebUI shows fewer cloud models than expected | `OPENCODE_GO_MODELS` restricts the list, or discovery returned 403 and GoModel fell back to its built-in 15 | Edit `OPENCODE_GO_MODELS` (see [Model selection](#model-selection-and-allowlists)), then `docker compose up -d --force-recreate gomodel`. |
+| Open WebUI shows fewer cloud models than expected | The `opencode_go` block in `config/gomodel/config.yaml` restricts the list, or the UI has not refreshed since GoModel restarted | Edit the block (see [Model selection](#model-selection-and-allowlists)), then `docker compose up -d --force-recreate gomodel` and reload the UI. |
 | A model shows under Models but not under Chat/Audio | The model has no `modes` metadata: it is absent from the ai-model-list catalog and its id matches no heuristic token | Declare `metadata: modes: [chat]` or `[audio_transcription]` on its entry in `config/gomodel/config.yaml`, then `docker compose up -d --force-recreate gomodel`. Note that an env `<PROVIDER>_MODELS` list shadows the file's model list and drops its metadata. |
-| A model returns `404 model_not_found` | The model is not in the provider allowlist | Add the exact ID to `OPENCODE_GO_MODELS` (cloud) or the `vllm` block in `config/gomodel/config.yaml`, then recreate GoModel. |
+| A model returns `404 model_not_found` | The model is not in the provider allowlist | Add the exact ID to the `opencode_go`, `opencode_embed`, or `vllm` block in `config/gomodel/config.yaml`, then recreate GoModel. |
 | Open WebUI exits at startup | `OPENWEBUI_GOMODEL_API_KEY`, `OPENWEBUI_SECRET_KEY`, or `OPENWEBUI_ADMIN_PASSWORD` is blank | Check `docker compose logs open-webui`, fill `.env`, then `docker compose up -d --force-recreate open-webui`. |
 | Login fails after changing `OPENWEBUI_ADMIN_PASSWORD` | The admin is created only when the database has no users | Use the original password, or reset `open_webui_data` (destructive). |
 | Admin UI changes revert after restart | Expected with `ENABLE_PERSISTENT_CONFIG=false` | This is the lock. Change the environment in `.env` and recreate the container. |
@@ -1352,7 +1403,7 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 | Port `80` already in use | Another service is bound to the edge port | Change `CADDY_HTTP_PORT` in `.env`, then recreate `caddy`. |
 | `502 Bad Gateway` from Caddy | The target is still starting or unhealthy | Check `docker compose ps` and the target log. MCP routes return `502` until the `browser` profile is started. |
 | Connection closed with no response | The client source is not in `CADDY_ALLOWED_NETWORKS` | Connect from the LAN/loopback, add the source CIDR to `CADDY_ALLOWED_NETWORKS`, or use a tunnel that presents a private/loopback source. Recreate `caddy`. |
-| Open WebUI model request returns `403` | The managed key does not allow that model or admin API | The UI key is limited to `opencode_go/*` and `vllm/*` with standard access. |
+| Open WebUI model request returns `403` | The managed key does not allow that model or admin API | The UI key is limited to `opencode_go/*`, `opencode_embed/*`, and `vllm/*` with standard access. |
 | `web-fetch` is unhealthy | The MCP server is still starting | Startup takes about 20–30 seconds. Check `docker compose logs web-fetch` and `docker compose ps web-fetch`. |
 | Chrome exits with `Failed to create a ProcessSingleton` | The host profile directory is not writable by UID 1000 | `mkdir -p "$HOME/.local/share/localme-chrome"` and `chown` it to `1000:1000` if needed. |
 | Chrome MCP path is unreachable | Chrome or `mcp-proxy` failed to start, or the profile is not running | Check `docker compose logs chrome-devtools` and use `http://<host>/chrome-devtools/mcp`. |
@@ -1373,7 +1424,7 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 
 - **No TLS yet.** The master key, managed keys, prompts, responses, UI login, and chats travel over plain HTTP on port `80`. Use a trusted LAN or VPN, or wait for the `443` phase with Caddy's internal CA.
 - **The master key is powerful.** It can access the admin API and all models. Use managed keys from the dashboard for clients and rotate the master key if it is exposed.
-- **The UI key is restricted.** Open WebUI uses a managed key limited to `opencode_go/*` and `vllm/*` with standard API access only. It is not the master key and cannot call the GoModel admin API. If it leaks, deactivate it in the dashboard and create a replacement.
+- **The UI key is restricted.** Open WebUI uses a managed key limited to `opencode_go/*`, `opencode_embed/*`, and `vllm/*` with standard API access only. It is not the master key and cannot call the GoModel admin API. If it leaks, deactivate it in the dashboard and create a replacement.
 - **The UI is intentionally isolated.** Open WebUI is attached only to the `internal: true` network. Do not attach it to the default network or publish its container port directly; that would remove the network layer of the hard lock. Keep the Caddy path blocks for Tether and machines.
 - **The edge is LAN-only.** Caddy accepts only loopback, Docker bridge, RFC1918, and IPv6 private/link-local sources. Compose cannot enforce source-CIDR rules, so do not remove `CADDY_ALLOWED_NETWORKS` and expect the port mapping to do it. For a stronger guarantee, bind `CADDY_BIND_ADDR` to a specific LAN IP instead of `0.0.0.0`.
 - **Open WebUI secrets.** `OPENWEBUI_SECRET_KEY` and `OPENWEBUI_ADMIN_PASSWORD` are as sensitive as the gateway keys. Keep `.env` at mode `600`, and do not reuse the admin password elsewhere.
