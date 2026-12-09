@@ -3,7 +3,7 @@ browserforge==1.2.4
 camoufox[geoip]==0.4.11
 fastapi==0.137.0
 fastmcp==3.4.2
-mcp==1.27.2
+mcp==1.30.0
 Pillow==12.2.0
 playwright==1.60.0
 PyAutoGUI==0.9.54
