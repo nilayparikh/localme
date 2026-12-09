@@ -1,5 +1,16 @@
 # LocalmE
 
+> [!WARNING]
+> **Personal / experimental project — not production software.**
+>
+> This is my personal playground for local agentic development and air-gapped,
+> self-hosted AI setups where I want to avoid public and frontier-lab services.
+> It is experimental, under active and arbitrary change, and comes with **no
+> support, hardening, audit, or guarantees** of any kind. It is **not suitable
+> for production**, multi-user deployments, or any use beyond experimental
+> purposes. Deploy and use it entirely at your own risk, and review the code and
+> configuration before running it anywhere that matters.
+
 Docker Compose stack with a single LAN entry point on **port `80`**. Caddy fronts **GoModel**, **Open WebUI**, **vLLM**, **Docling Serve**, and both browser MCP sidecars:
 
 - **OpenCode Go** (cloud)
