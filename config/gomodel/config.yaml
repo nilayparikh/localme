@@ -1,0 +1,42 @@
+# GoModel gateway configuration.
+#
+# Mounted read-only at /app/config/config.yaml (the image's working
+# directory is /app, and GoModel loads config/config.yaml at startup).
+#
+# Environment variables always win over this file, so the cloud provider
+# stays env-driven in docker-compose.yml. This file carries only what env
+# vars cannot express cleanly: the local model's dashboard category and
+# the audio request-logging policy.
+#
+# Reference: https://gomodel.enterpilot.io/docs/advanced/configuration
+
+logging:
+  # Never persist uploaded or returned audio in the request log.
+  # Dictation-style clients send many small audio chunks; storing each as
+  # base64 would grow the gomodel_data volume continuously. With this off
+  # (it is also the default, pinned here so it can never flip by accident)
+  # audio entries keep their metadata and a sized placeholder instead of
+  # the bytes. Requires logging.log_bodies to remain true (the default):
+  # non-audio bodies keep being logged as before.
+  log_audio_bodies: false
+
+providers:
+  # Local vLLM. Normally registered from VLLM_BASE_URL, but a declared
+  # provider takes precedence over the env registration of the same name,
+  # and only this file can attach model metadata. Without `modes`, the
+  # local model is absent from the ai-model-list catalog and carries no
+  # heuristic hint, so the dashboard leaves it unclassified instead of
+  # showing it under text generation.
+  #
+  # Variables are expanded at load time, so .env keeps driving the URL,
+  # key, and model id. The list below is authoritative for this provider:
+  # do NOT also set VLLM_MODELS in .env, an env list shadows this one and
+  # its metadata is dropped.
+  vllm:
+    type: vllm
+    base_url: "${VLLM_BASE_URL}"
+    api_key: "${VLLM_API_KEY:-}"
+    models:
+      - id: "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}"
+        metadata:
+          modes: [chat]

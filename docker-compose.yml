@@ -1,8 +1,16 @@
 name: localme
 
+# Long-lived services pin container_name so `docker ps` shows stable names
+# instead of <project>-<service>-1. Compose still targets them by service name
+# (ps, logs, exec, up, down), and inter-service DNS keeps using the service
+# name, so gomodel:8080 and docling-serve:5001 are unaffected. Consequences:
+# no `docker compose up --scale`, and only one copy of this stack at a time.
+# vllm-download is intentionally unnamed: `compose run --rm` ignores the name.
+
 services:
   gomodel:
     image: enterpilot/gomodel:latest
+    container_name: localme-gomodel
     restart: unless-stopped
     ports:
       # Loopback-only fallback for local admin/debug access. LAN clients use
@@ -25,11 +33,11 @@ services:
       # the list are refused with 404 model_not_found.
       OPENCODE_GO_MODELS_MODE: ${OPENCODE_GO_MODELS_MODE:-allowlist}
 
-      # Local vLLM. A blank base URL disables the provider.
+      # Local vLLM. A blank base URL disables the provider. The model list
+      # and its `chat` mode live in config/gomodel/config.yaml and expand
+      # from VLLM_MODEL; an env VLLM_MODELS would shadow that list and drop
+      # the metadata, so it is intentionally not passed here.
       VLLM_BASE_URL: ${VLLM_BASE_URL:-}
-      VLLM_MODELS: ${VLLM_MODELS:-${VLLM_MODEL:-}}
-      # Same guarantee for the local provider.
-      VLLM_MODELS_MODE: ${VLLM_MODELS_MODE:-allowlist}
       VLLM_API_KEY: ${VLLM_API_KEY:-}
 
       # Persist dashboard keys and usage in the named volume.
@@ -42,12 +50,16 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - gomodel_data:/app/data
+      # Model metadata (vLLM category) and the audio request-logging
+      # policy. Env vars still win over anything in this file.
+      - ./config/gomodel/config.yaml:/app/config/config.yaml:ro
     networks:
       - default
       - gomodel_internal
 
   vllm:
     image: ${VLLM_IMAGE:-eugr/spark-vllm-b12x:latest}
+    container_name: localme-vllm
     restart: unless-stopped
     # Match eugr/spark-vllm-docker solo mode. Host networking keeps the
     # existing GoModel endpoint at host.docker.internal:8000 and avoids
@@ -174,6 +186,7 @@ services:
 
   open-webui:
     image: openwebui/open-webui:0.13.5
+    container_name: localme-open-webui
     restart: unless-stopped
     depends_on:
       gomodel:
@@ -186,6 +199,16 @@ services:
       ENABLE_OLLAMA_API: "false"
       OPENAI_API_CONFIGS: '{"0":{"enable":true}}'
       ENABLE_FORWARD_USER_INFO_HEADERS: "true"
+
+      # RAG document ingestion: hand PDFs and Office files to Docling Serve for
+      # layout-aware extraction. No colon default, so setting
+      # CONTENT_EXTRACTION_ENGINE= (empty) in .env restores Open WebUI's default
+      # loader instead of falling back to docling. No scheme: Open WebUI adds it.
+      CONTENT_EXTRACTION_ENGINE: ${CONTENT_EXTRACTION_ENGINE-docling}
+      DOCLING_SERVER_URL: ${DOCLING_SERVER_URL:-docling-serve:5001}
+      DOCLING_API_KEY: ${DOCLING_API_KEY:-}
+      # Seconds to wait for one conversion. Raise it for large scanned PDFs.
+      DOCLING_API_TIMEOUT: ${DOCLING_API_TIMEOUT:-300}
 
       # Environment variables win. Admin UI changes are session-only and
       # revert on the next restart.
@@ -233,10 +256,101 @@ services:
       retries: 12
       start_period: 30s
 
+  # Docling Serve: document conversion API (PDF/Office/HTML/images to
+  # Markdown, JSON, DoclingDocument) plus its playground UI. It shares the
+  # GB10 with vLLM. Caddy is its only LAN entry point at /docling; the service
+  # publishes no host port. Open WebUI reaches it on gomodel_internal for RAG
+  # ingestion, and it joins the default network so http(s) URL sources and any
+  # extra model download work.
+  docling-serve:
+    # CUDA builds currently publish only :main and sha256-* tags upstream, so
+    # there is no release tag to pin. Keep :main here and pin a digest in .env
+    # for reproducible pulls. Requires an NVIDIA driver >= 580.
+    image: ${DOCLING_IMAGE:-ghcr.io/docling-project/docling-serve-cu13:main}
+    container_name: localme-docling-serve
+    restart: unless-stopped
+    environment:
+      # Caddy strips /docling before forwarding. The root path only tells the
+      # app its public prefix so generated doc and OpenAPI links stay prefixed.
+      # It is informational: uvicorn does not rewrite the request path.
+      UVICORN_HOST: 0.0.0.0
+      UVICORN_PORT: "5001"
+      # One worker is required with the local engine: tasks are per-worker, so
+      # more than one makes async task lookups return 404.
+      UVICORN_WORKERS: "1"
+      UVICORN_ROOT_PATH: /docling
+
+      DOCLING_SERVE_ENABLE_UI: "true"
+      DOCLING_SERVE_ENG_KIND: local
+      # Worker threads in the local engine. Models are shared across them so
+      # concurrency does not multiply the GPU footprint.
+      DOCLING_SERVE_ENG_LOC_NUM_WORKERS: ${DOCLING_NUM_WORKERS:-2}
+      DOCLING_SERVE_ENG_LOC_SHARE_MODELS: "true"
+
+      # Lazy warm-up keeps restarts fast and lets Caddy and Open WebUI come up
+      # without waiting for the models. Set true to pay the load at boot instead
+      # of on the first conversion.
+      DOCLING_SERVE_LOAD_MODELS_AT_BOOT: ${DOCLING_LOAD_MODELS_AT_BOOT:-false}
+      # Synchronous endpoints answer 504 past this; longer than the 120s default
+      # so Open WebUI ingestion of a real PDF does not race it.
+      DOCLING_SERVE_MAX_SYNC_WAIT: ${DOCLING_MAX_SYNC_WAIT:-300}
+
+      DOCLING_DEVICE: ${DOCLING_DEVICE:-cuda}
+
+      # Optional. When set, every request must carry X-Api-Key. The same value
+      # is handed to Open WebUI below.
+      DOCLING_SERVE_API_KEY: ${DOCLING_API_KEY:-}
+
+      # Callbacks make the server POST to a client-supplied URL. Unused here, and
+      # they are an SSRF vector, so they are refused with 422.
+      DOCLING_SERVE_ENABLE_CALLBACKS: "false"
+      # Keep inference local: no API-based model backends.
+      DOCLING_SERVE_ENABLE_REMOTE_SERVICES: "false"
+      # Stop a pathological document from pinning a worker indefinitely. Raise it
+      # together with DOCLING_MAX_SYNC_WAIT for very large scanned PDFs.
+      DOCLING_SERVE_MAX_DOCUMENT_TIMEOUT: ${DOCLING_MAX_DOCUMENT_TIMEOUT:-600}
+
+      DOCLING_SERVE_LOG_FORMAT: ${LOG_FORMAT:-text}
+      TZ: ${TZ:-UTC}
+    # docling-serve validates api_key as a plain string, so an empty
+    # DOCLING_SERVE_API_KEY aborts startup, while an absent one means "no auth".
+    # Drop the blank case so DOCLING_API_KEY may stay blank in .env. exec keeps
+    # docling-serve PID 1, so Compose still owns signals, restart, logs, health.
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        if [ -z "$${DOCLING_SERVE_API_KEY:-}" ]; then unset DOCLING_SERVE_API_KEY; fi
+        exec docling-serve run
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    networks:
+      - default
+      - gomodel_internal
+    healthcheck:
+      # /health answers as soon as the app is serving; /ready also waits for the
+      # models, which would make the container unhealthy for minutes on boot.
+      # The image has no curl, so probe with the interpreter it does ship.
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health', timeout=5)\""]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # Unified LAN edge proxy. Port 80 only for now; 443 is reserved for a
   # later phase with Caddy's internal CA.
   caddy:
     image: caddy:2.11.9-alpine
+    container_name: localme-caddy
     restart: unless-stopped
     depends_on:
       gomodel:
@@ -279,6 +393,7 @@ services:
   web-fetch:
     profiles: ["browser"]
     image: ${WEB_IMAGE:-web-fetch:local}
+    container_name: localme-web-fetch
     pull_policy: never
     build:
       context: ./docker/browser
@@ -307,6 +422,7 @@ services:
   chrome-devtools:
     profiles: ["browser"]
     image: ${CHROME_IMAGE:-chrome-devtools:local}
+    container_name: localme-chrome-devtools
     pull_policy: never
     build:
       context: ./docker/browser

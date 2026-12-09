@@ -2,8 +2,10 @@
 #
 # Open WebUI stays at the root because it does not support subpaths.
 # Other applications use dedicated prefixes:
+#   /v1               Standard OpenAI-compatible API (rewritten to GoModel)
 #   /gomodel          GoModel API, dashboard, assets, and health
 #   /vllm             vLLM OpenAI-compatible API and health
+#   /docling          Docling Serve API, docs, and playground UI
 #   /web-fetch        web-fetch MCP
 #   /chrome-devtools  Chrome DevTools MCP
 #   /caddy            Caddy edge health
@@ -45,6 +47,22 @@
 		}
 	}
 
+	# Standard OpenAI-compatible surface at the root: /v1/models,
+	# /v1/chat/completions, /v1/responses, /v1/embeddings,
+	# /v1/audio/transcriptions, ... The rewrite lands them on GoModel's
+	# BASE_PATH routes, so clients use the stock base URL
+	# http://<host>/v1 with a GoModel key while the gateway keeps its
+	# keys, model allowlists, logging, and usage tracking. Open WebUI's
+	# own API lives under /api/v1, so the root /v1 prefix is free; the
+	# dashboard and admin API remain exclusive to /gomodel/*.
+	@openai path /v1 /v1/*
+	handle @openai {
+		rewrite * /gomodel{uri}
+		reverse_proxy gomodel:8080 {
+			flush_interval -1
+		}
+	}
+
 	# vLLM health under its own prefix.
 	handle /vllm/healthz {
 		rewrite * /health
@@ -56,6 +74,31 @@
 	handle @vllm {
 		uri strip_prefix /vllm
 		reverse_proxy {$CADDY_VLLM_UPSTREAM} {
+			flush_interval -1
+		}
+	}
+
+	# Bare /docling has no upstream route; send it to the UI so its relative
+	# asset links resolve under the prefix.
+	handle /docling {
+		redir * /docling/ 308
+	}
+
+	# Docling Serve health under its own prefix.
+	handle /docling/healthz {
+		rewrite * /health
+		reverse_proxy docling-serve:5001
+	}
+
+	# Docling Serve API, docs, and playground UI. Strip /docling before
+	# forwarding; UVICORN_ROOT_PATH=/docling keeps generated links prefixed.
+	# The UI derives its API base from the /ui segment of its own path, so it
+	# works at http://<host>/docling/ui/ without further rewrites. /docling/*
+	# deliberately excludes the bare path, which the redirect above owns.
+	@docling path /docling/*
+	handle @docling {
+		uri strip_prefix /docling
+		reverse_proxy docling-serve:5001 {
 			flush_interval -1
 		}
 	}

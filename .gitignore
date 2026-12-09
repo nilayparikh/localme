@@ -5,4 +5,6 @@
 .DS_Store
 __pycache__/
 *.pyc
-.vscode/settings.json
+.mypy_cache/
+.pytest_cache/
+.vscode/

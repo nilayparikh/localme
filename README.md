@@ -1,11 +1,11 @@
 # LocalmE
 
-Docker Compose stack with a single LAN entry point on **port `80`**. Caddy fronts **GoModel**, **Open WebUI**, **vLLM**, and both browser MCP sidecars:
+Docker Compose stack with a single LAN entry point on **port `80`**. Caddy fronts **GoModel**, **Open WebUI**, **vLLM**, **Docling Serve**, and both browser MCP sidecars:
 
 - **OpenCode Go** (cloud)
 - **vLLM** (local, bundled in this Compose project) using the [`eugr/spark-vllm-docker`](https://github.com/eugr/spark-vllm-docker) Single Spark Qwen3.8 Flash Next FP4 Local recipe
 
-GoModel is the reverse proxy / AI gateway for exactly two upstream providers. Open WebUI is hard-locked to GoModel: every chat goes through the gateway, and the UI cannot add or reach another model provider. vLLM runs as part of the stack on the host network and is managed by Compose.
+GoModel is the reverse proxy / AI gateway for exactly two upstream providers. Open WebUI is hard-locked to GoModel: every chat goes through the gateway, and the UI cannot add or reach another model provider. vLLM runs as part of the stack on the host network and is managed by Compose. Docling Serve converts PDFs, Office documents, HTML, and images into Markdown, JSON, or `DoclingDocument`; it backs Open WebUI's document ingestion and is also usable directly at `/docling`.
 
 Two optional browser MCP sidecars are vendored in this repository:
 **`web-fetch`** (`web_fetch`) and **`chrome-devtools`** (Chrome DevTools MCP).
@@ -16,15 +16,18 @@ the LAN directly.
 
 | In scope | Out of scope |
 |---|---|
-| Caddy edge on port `80` for UI, inference, and MCP | Public internet ingress |
+| Caddy edge on port `80` for UI, inference, document conversion, and MCP | Public internet ingress |
 | GoModel container behind Caddy | Building a custom vLLM image |
 | OpenCode Go provider | Multi-node vLLM or multiple local models |
 | Bundled vLLM serving Qwen3.8-Flash-Next-FP4-Local | Additional upstream providers (OpenAI, Gemini, Ollama, OpenRouter, etc.) |
 | Open WebUI behind Caddy | TLS on port `443` (reserved for a later phase) |
+| Docling Serve container behind Caddy, and as Open WebUI's extraction engine | Docling API authentication beyond an optional shared API key |
 | LAN source allowlist and Tether/machine path blocks | Redis or PostgreSQL |
 | Optional `web-fetch` fetch-only MCP sidecar | Web search (`web_search`, search engines, parsers) |
 | Optional `chrome-devtools` Chrome DevTools MCP sidecar | Authentication on the MCP endpoints |
-| `.env` plus per-service runtime config under `config/` | `config.yaml` |
+| Standard OpenAI surface at `/v1/*` (Caddy rewrite into GoModel) | `config.yaml` beyond the local model list and the audio-logging policy |
+| Local vLLM model categorized for the dashboard (`chat`) | Speech-to-text, speech-to-speech, and other audio models |
+| `.env` plus per-service runtime config under `config/` | |
 | Dashboard keys and usage persistence | Chrome CDP path proxying |
 | Open WebUI data persistence | |
 | Vendored MCP container source built locally | |
@@ -36,10 +39,13 @@ The Anthropic-compatible `/gomodel/v1/messages` endpoint is a client-facing prot
 ## Architecture
 
 ```text
-Browser ───────────────► Caddy :80 ──► /          Open WebUI
-OpenCode / Claude Code ─► Caddy :80 ──► /gomodel  GoModel ──┬─► OpenCode Go
-curl / API client ──────► Caddy :80 ──► /gomodel  GoModel ──┴─► vLLM :8000
-curl / API client ──────► Caddy :80 ──► /vllm
+Browser ───────────────► Caddy :80 ──► /            Open WebUI
+OpenAI SDK / curl ──────► Caddy :80 ──► /v1/*    ─┐ (rewritten to /gomodel/*)
+OpenCode / Claude Code ─► Caddy :80 ──► /gomodel ─┴► GoModel ─┬─► OpenCode Go
+curl / API client ──────► Caddy :80 ──► /vllm                 ├─► vLLM :8000
+curl / Browser ─────────► Caddy :80 ──► /docling  Docling Serve ──► GPU models
+Open WebUI ────────────────────────────► gomodel:8080/gomodel/v1
+Open WebUI ────────────────────────────► docling-serve:5001  (RAG ingestion)
 MCP client ─────────────► Caddy :80 ──► /web-fetch
 MCP client ─────────────► Caddy :80 ──► /chrome-devtools
 ```
@@ -49,16 +55,24 @@ Caddy routes by path on port `80`:
 | Path | Upstream |
 |---|---|
 | `/` and all UI paths | Open WebUI |
+| `/v1` and `/v1/*` | GoModel (rewritten to `/gomodel/*`; standard OpenAI client surface) |
 | `/gomodel` and `/gomodel/*` | GoModel API, health, dashboard, and assets |
 | `/vllm` and `/vllm/*` | vLLM (prefix stripped) |
+| `/docling/*` | Docling Serve API, docs, and UI (prefix stripped) |
 | `/web-fetch/*` | web-fetch MCP (prefix stripped) |
 | `/chrome-devtools/*` | chrome-devtools MCP (prefix stripped) |
 | `/caddy/healthz` | Caddy |
 
 GoModel runs with `BASE_PATH=/gomodel`, so its API, health, assets, and
-dashboard live under `/gomodel/*`. Open WebUI is served at the root because the
-upstream image does not support subpath hosting; its `/api`, `/admin`, `/static`,
-`/_app`, and app routes work unmodified.
+dashboard live under `/gomodel/*`. Caddy additionally rewrites the standard
+OpenAI surface: requests to `/v1/*` land on `/gomodel/v1/*`, so stock
+OpenAI-compatible clients can use `http://<host>/v1` as their base URL while
+the gateway keeps its keys, allowlists, logging, and usage tracking. Open
+WebUI is served at the root because the upstream image does not support
+subpath hosting; its `/api`, `/admin`, `/static`, `/_app`, and app routes work
+unmodified. Docling Serve runs with `UVICORN_ROOT_PATH=/docling` and Caddy
+strips the prefix before forwarding, so both its generated documentation
+links and its UI keep working under the prefix.
 
 GoModel selects the upstream from the model ID prefix:
 
@@ -70,7 +84,8 @@ GoModel also accepts the unqualified upstream ID, but the qualified form is what
 Open WebUI is a client, not a provider. It has one OpenAI-compatible connection,
 `http://gomodel:8080/gomodel/v1`, and lives only on the `gomodel_internal` network with
 GoModel. That network is `internal: true`, so the UI has no route to the
-internet, the host, or vLLM. Caddy joins the internal and default networks,
+internet, the host, or vLLM. Its only other peer there is Docling Serve, which
+it uses for document ingestion. Caddy joins the internal and default networks,
 publishes port `80`, accepts only loopback/private source addresses, and blocks
 Open WebUI's Tether/machine endpoints.
 
@@ -79,6 +94,12 @@ reaches it at `http://host.docker.internal:8000/v1`; Caddy reaches it at
 `host.docker.internal:8000` for `/vllm/*`. Open WebUI, which is only on the
 internal network, cannot reach it. Direct vLLM on `8000` is still exposed on the
 LAN until the optional isolation phase; use `/vllm/*` for proxied access.
+
+Docling Serve is a Compose service attached to both networks: the default one,
+so `http` and `https` document sources and model downloads work, and
+`gomodel_internal`, so Open WebUI can reach it for ingestion. It publishes no
+host port; Caddy at `/docling/*` is its only LAN entry point. It uses the same
+GPU as vLLM, so conversions and inference contend for memory and compute.
 
 The optional MCP sidecars are attached to the Compose default network. They
 have no host ports; Caddy exposes them by path:
@@ -104,15 +125,20 @@ LAN IP.
 | What you are configuring | URL to enter | Path notes |
 |---|---|---|
 | Open WebUI | `http://<host>/` | UI entry and all nested UI routes. No prefix. |
-| GoModel — OpenAI-compatible client | `http://<host>/gomodel/v1` | Base URL includes `/gomodel/v1`; clients append `/models`, `/chat/completions`, `/responses`, etc. |
+| GoModel — standard OpenAI client | `http://<host>/v1` | Caddy rewrites `/v1/*` to `/gomodel/v1/*`. Clients append `/models`, `/chat/completions`, `/responses`, `/audio/transcriptions`, etc. Recommended for OpenAI SDKs. |
+| GoModel — OpenAI-compatible client | `http://<host>/gomodel/v1` | Base URL includes `/gomodel/v1`; clients append `/models`, `/chat/completions`, `/responses`, etc. Same routes as above. |
 | GoModel — Anthropic-compatible client | `http://<host>/gomodel` | Base URL has no `/v1`; Claude Code appends `/v1/messages`. |
 | GoModel — dashboard | `http://<host>/gomodel/admin/dashboard` | Nested under the GoModel prefix. |
 | vLLM — via Caddy | `http://<host>/vllm/v1` | `/vllm` is stripped before forwarding to vLLM. |
+| Docling — API base | `http://<host>/docling` | Clients append `/v1/convert/source`, `/v1/convert/file`, `/v1/status/poll/{id}`, `/v1/result/{id}`, etc. |
+| Docling — playground UI | `http://<host>/docling/ui/` | Browser UI for trying conversions. `/docling` redirects here. |
+| Docling — API docs | `http://<host>/docling/docs` | Interactive reference. `/docling/openapi.json` serves the schema. |
 | Web fetch MCP | `http://<host>/web-fetch/mcp` | Exact `/mcp` path under `/web-fetch`. |
 | Chrome DevTools MCP | `http://<host>/chrome-devtools/mcp` | Exact `/mcp` path under `/chrome-devtools`. |
 | Web UI health | `http://<host>/health` | Proxied to Open WebUI `/health`. |
 | GoModel health | `http://<host>/gomodel/health` | Native GoModel health. `/gomodel/healthz` is an alias. |
 | vLLM health | `http://<host>/vllm/health` | Native vLLM health. `/vllm/healthz` is an alias. |
+| Docling health | `http://<host>/docling/health` | Liveness. `/docling/healthz` is an alias; `/docling/ready` also waits for the models to load. |
 | Web fetch health | `http://<host>/web-fetch/healthz` | Edge liveness. MCP itself answers `406` at `/web-fetch/mcp`. |
 | Chrome MCP health | `http://<host>/chrome-devtools/healthz` | Edge liveness. MCP answers `400` at `/chrome-devtools/mcp`. |
 | Caddy health | `http://<host>/caddy/healthz` | Edge liveness, returns `ok`. |
@@ -122,12 +148,17 @@ Path rules:
 
 - Open WebUI is at the root because it does not support subpath hosting.
 - GoModel runs with `BASE_PATH=/gomodel`; its API, dashboard, assets, and health
-  are all under `/gomodel/*`. There is no root `/v1` alias.
+  are all under `/gomodel/*`. Caddy additionally rewrites the standard surface
+  `/v1/*` onto `/gomodel/v1/*`; the admin dashboard and health stay exclusive
+  to `/gomodel/*`, and Open WebUI keeps its own `/api/v1/*` API.
 - MCP clients must use the full `/mcp` URL. A plain browser `GET` returns `406`
   on `/web-fetch/mcp` and `400` on `/chrome-devtools/mcp`; both are expected
   without an MCP session.
-- `/vllm/*` bypasses GoModel's keys and model allowlists. Set `VLLM_API_KEY` if
-  the vLLM endpoint must be authenticated.
+- `/vllm/*` bypasses GoModel's keys and model allowlists. Set
+  `VLLM_API_KEY` if the vLLM endpoint must be authenticated.
+- Docling is reachable only under `/docling/*`. The bare `/docling` redirects to
+  `/docling/ui/`; a trailing slash matters there because the UI resolves its
+  assets and API base relative to its own path.
 - If Nvidia Sync or another tunnel presents a CGNAT source, add
   `100.64.0.0/10` to `CADDY_ALLOWED_NETWORKS`; otherwise Caddy aborts it.
 
@@ -139,7 +170,8 @@ Path rules:
 - Port `80` free on the host; port `443` is reserved for a later TLS phase
 - Loopback ports `8080` (GoModel fallback) and `9222` (Chrome CDP)
 - vLLM port `8000` (currently on all host interfaces until the isolation phase)
-- About 18 GB for the vLLM image, 100 GB for the model cache, a few GB for compile caches, and 2 GB for Open WebUI
+- About 18 GB for the vLLM image, 100 GB for the model cache, a few GB for compile caches, 2 GB for Open WebUI, and about 9 GB for the Docling Serve CUDA image
+- Docling GPU conversions need an NVIDIA driver `>= 580` (the CUDA 13 image requirement)
 - Sidecar resources: about 2 GB RAM for `web-fetch` and 512 MB shared memory for `chrome-devtools`
 - An OpenCode Go API key (optional if you only use local vLLM)
 - `curl`; `jq` is optional but used in the examples
@@ -167,8 +199,8 @@ All values go in **`.env`** at the repository root. Never commit `.env`.
 |---|---|---|
 | `VLLM_BASE_URL` | Yes, for local | The vLLM OpenAI-compatible endpoint, including `/v1`. The bundled vLLM uses host networking, so use `http://host.docker.internal:8000/v1` on this Spark. For an external vLLM, use `http://<vllm-host-or-ip>:8000/v1`. |
 | `VLLM_MODEL` | Yes, for local | The exact `id` returned by the vLLM `/v1/models` endpoint. This is also the model served by the bundled service, currently `nvidia/Qwen3.8-Flash-Next-FP4-Local`. |
-| `VLLM_MODELS` | No | Comma-separated list of the local models you want to expose. Falls back to `VLLM_MODEL` when blank. Other vLLM models return `404 model_not_found`. |
-| `VLLM_MODELS_MODE` | No | Same as `OPENCODE_GO_MODELS_MODE`. The Compose default is `allowlist`. |
+| `VLLM_MODEL` | Yes, for local | The exact `id` returned by the vLLM `/v1/models` endpoint. This is also the model served by the bundled service, currently `nvidia/Qwen3.8-Flash-Next-FP4-Local`. GoModel's local model list wraps this value (`config/gomodel/config.yaml`), so it stays the single source of truth. |
+| `VLLM_MODELS_MODE` | No | No longer read. The local list and its `chat` mode live in `config/gomodel/config.yaml`; an env `VLLM_MODELS` would shadow them and drop the metadata. |
 | `VLLM_IMAGE` | No | Image for the bundled vLLM service and the one-shot downloader. Defaults to `eugr/spark-vllm-b12x:latest`; pin the digest for reproducibility. |
 | `VLLM_HF_CACHE` | No | Host path for the shared Hugging Face cache. Defaults to `$HOME/.cache/huggingface`. If set, use an absolute path. |
 | `VLLM_UID` / `VLLM_GID` | No | Host UID/GID used by the one-shot downloader to repair cache ownership. Defaults to `1000:1000`; find yours with `id -u` and `id -g`. |
@@ -212,6 +244,26 @@ curl -s http://127.0.0.1/vllm/v1/models | jq -r '.data[].id'
 Open WebUI does **not** receive `GOMODEL_MASTER_KEY`, `OPENCODE_GO_API_KEY`, or
 `VLLM_API_KEY`. It gets only the restricted managed key.
 
+### Docling Serve
+
+| Variable | Required | What to put there |
+|---|---|---|
+| `DOCLING_IMAGE` | No | Container image. Defaults to `ghcr.io/docling-project/docling-serve-cu13:main`. CUDA builds have no release tags upstream, so `:main` floats; pin a digest for reproducibility. Use `ghcr.io/docling-project/docling-serve-cpu:v1.41.0` to run without a GPU. |
+| `DOCLING_DEVICE` | No | `cuda`, `cpu`, or `cuda:<n>`. Defaults to `cuda`; set `cpu` when using the CPU image. |
+| `DOCLING_API_KEY` | No | Optional shared secret. When set, every request must send `X-Api-Key`, and Open WebUI receives the same value automatically. Blank means no auth. |
+| `DOCLING_NUM_WORKERS` | No | Local-engine worker threads. Defaults to `2`; lower to `1` if conversions contend with vLLM or hit out-of-memory errors. |
+| `DOCLING_LOAD_MODELS_AT_BOOT` | No | `true` warms the models at start instead of on the first conversion. Defaults to `false` so restarts stay fast. |
+| `DOCLING_MAX_SYNC_WAIT` | No | Seconds a synchronous endpoint waits before returning `504`. Defaults to `300`. |
+| `DOCLING_MAX_DOCUMENT_TIMEOUT` | No | Hard per-document cap in seconds; a conversion past it fails rather than pinning a worker. Defaults to `600`. |
+| `CONTENT_EXTRACTION_ENGINE` | No | Open WebUI ingestion engine. Defaults to `docling`. Set it empty (`CONTENT_EXTRACTION_ENGINE=`) to use Open WebUI's default loader instead. |
+| `DOCLING_SERVER_URL` | No | How Open WebUI reaches the container. Defaults to `docling-serve:5001`, no scheme; Open WebUI adds `http://`. |
+| `DOCLING_API_TIMEOUT` | No | Seconds Open WebUI waits for one extraction. Defaults to `300`; raise it for large scanned PDFs. |
+
+Docling Serve needs no model download: the layout, table, and OCR weights are
+baked into the image at `/opt/app-root/src/.cache/docling/models`. Optional
+extra presets (for example the VLM pipeline) download on first use, which is why
+the service joins the default network.
+
 ### Browser MCP sidecars (optional)
 
 | Variable | Required | What to put there |
@@ -225,9 +277,10 @@ The MCP endpoints themselves have no host ports. Use:
 `http://<host>/web-fetch/mcp` and `http://<host>/chrome-devtools/mcp`.
 
 Runtime config files that are bind-mounted into containers live under
-`config/<compose-service>/`. The only one today is
-`config/caddy/Caddyfile`. The MCP sidecars are configured entirely through the
-variables above.
+`config/<compose-service>/`: `config/caddy/Caddyfile` and
+`config/gomodel/config.yaml` (the local vLLM model list and the audio
+request-logging policy; environment variables still win). The MCP sidecars
+are configured entirely through the variables above.
 
 ### Where to put the values
 
@@ -244,7 +297,7 @@ variables above.
   not in `.env`.
 - **Open WebUI chats and settings:** the `open_webui_data` volume, not in `.env`.
 - **HF token:** keep `HF_TOKEN` out of `.env`, because `gomodel` receives every variable from that file. Export it only for the downloader command.
-- **No `config.yaml`.** This stack is env-first by design.
+- **`config.yaml`, the one exception:** `config/gomodel/config.yaml` declares the local vLLM model with its `chat` mode and pins the audio request-logging policy. Everything else stays env-first; environment variables win over that file, except that the file's `models` metadata is what gives the local model a dashboard category.
 
 Quote `.env` values that contain spaces, `#`, or `$`. For example:
 
@@ -274,7 +327,6 @@ OPENCODE_GO_API_KEY='sk-example#value'
    ```dotenv
    VLLM_BASE_URL=http://host.docker.internal:8000/v1
    VLLM_MODEL=nvidia/Qwen3.8-Flash-Next-FP4-Local
-   VLLM_MODELS=nvidia/Qwen3.8-Flash-Next-FP4-Local
    VLLM_IMAGE=eugr/spark-vllm-b12x:latest
    ```
 
@@ -286,6 +338,7 @@ OPENCODE_GO_API_KEY='sk-example#value'
 
    ```bash
    mkdir -p ~/.cache/{vllm,flashinfer,b12x} ~/.triton ~/.tilelang
+   mkdir -p ~/.cache/nim && chmod 777 ~/.cache/nim
    ```
 
 5. Download the model into the shared Hugging Face cache:
@@ -362,26 +415,30 @@ OPENCODE_GO_API_KEY='sk-example#value'
    docker compose ps
    ```
 
-   Expected: `vllm`, `gomodel`, `open-webui`, and `caddy` are `Up`. `vllm` can
-   take several minutes to become healthy; the UI and cloud models are available
-   before the local model finishes loading.
+   Expected: `vllm`, `gomodel`, `open-webui`, `docling-serve`, and `caddy` are
+   `Up`. `vllm` can take several minutes to become healthy; the UI, cloud
+   models, and document conversion are available before the local model
+   finishes loading.
 
 10. Verify the gateway and UI through Caddy:
 
     ```bash
     curl -fsS http://127.0.0.1/caddy/healthz
     curl -fsS http://127.0.0.1/health
+    curl -fsS http://127.0.0.1/docling/ready
     ```
 
     ```bash
     set -a; . ./.env; set +a
     curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
       http://127.0.0.1/gomodel/v1/models | jq -r '.data[].id'
+    curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
+      http://127.0.0.1/v1/models | jq -r '.data[].id'   # same list via the standard alias
     ```
 
     Expected: one `opencode_go/*` ID per model in `OPENCODE_GO_MODELS`, plus
-    `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`. If `OPENCODE_GO_MODELS` is blank,
-    GoModel lists everything the upstream exposes. See
+    `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`. If `OPENCODE_GO_MODELS` is
+    blank, GoModel lists everything the upstream exposes. See
     [Model selection](#model-selection-and-allowlists) to choose the list.
 
 11. Open the UI and dashboard:
@@ -471,13 +528,167 @@ The bundled service is the default. To use a vLLM running elsewhere:
    `--api-key`.
 5. Ensure only one process owns port `8000` on the Spark.
 
+## Docling Serve
+
+The `docling-serve` service runs [Docling Serve](https://github.com/docling-project/docling-serve)
+on the GPU. It converts PDFs, Office documents, HTML, and images into Markdown,
+HTML, JSON, or `DoclingDocument`, and is used in two ways:
+
+- **Directly** through Caddy at `http://<host>/docling/*`, including a
+  playground UI at `/docling/ui/`.
+- **From Open WebUI** as its RAG content-extraction engine, over the internal
+  network at `docling-serve:5001`.
+
+It publishes no host port and has no authentication beyond the optional
+`DOCLING_API_KEY`; Caddy's LAN allowlist is the gate.
+
+Defaults this Compose file sets, and why:
+
+| Setting | Value | Reason |
+|---|---|---|
+| `UVICORN_WORKERS` | `1` | The local engine keeps tasks per worker, so more than one makes async task lookups return `404`. |
+| `UVICORN_ROOT_PATH` | `/docling` | Keeps the generated docs and OpenAPI links under the Caddy prefix. |
+| `DOCLING_SERVE_ENABLE_UI` | `true` | Serves the playground at `/docling/ui/`. |
+| `DOCLING_SERVE_ENG_LOC_SHARE_MODELS` | `true` | Worker threads share one set of loaded models instead of one set each. |
+| `DOCLING_SERVE_ENABLE_CALLBACKS` | `false` | Callbacks make the server POST to a client-supplied URL. Unused here, so they are refused as an SSRF vector. |
+| `DOCLING_SERVE_ENABLE_REMOTE_SERVICES` | `false` | No API-based model backends; inference stays on this machine. |
+| `DOCLING_SERVE_LOAD_MODELS_AT_BOOT` | `false` | Keeps restarts fast; the first conversion pays the load. Set `true` if latency on the first request matters. |
+| `DOCLING_SERVE_MAX_DOCUMENT_TIMEOUT` | `600` | Stops one pathological document from occupying a worker indefinitely. |
+| `DOCLING_SERVE_API_KEY` | unset unless `DOCLING_API_KEY` is set | The container's start command unsets a blank value, because the app rejects an empty key but treats an absent one as "no auth". |
+
+### Verify it
+
+```bash
+docker compose ps docling-serve
+curl -fsS http://127.0.0.1/docling/healthz
+curl -fsS http://127.0.0.1/docling/ready
+curl -fsS http://127.0.0.1/docling/openapi.json | jq -r '.info.title'
+```
+
+Expected: the container is `Up (healthy)`, the health endpoints answer, and the
+OpenAPI title is `Docling Serve`.
+
+Confirm Open WebUI can reach it on the internal network:
+
+```bash
+docker compose exec open-webui \
+  curl -s -o /dev/null -w '%{http_code}\n' http://docling-serve:5001/ready
+```
+
+Expected: `200`.
+
+Confirm the container actually sees the GPU and that the models can run on it:
+
+```bash
+docker compose exec docling-serve python -c \
+  "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+Expected on the GB10: a CUDA version and `True` with the device name. If this
+reports `False` or `no kernel image is available for execution on the device`,
+use the CPU image described below.
+
+### Convert a document
+
+Synchronous, single file, Markdown in the response body:
+
+```bash
+curl -s -X POST http://127.0.0.1/docling/v1/convert/file \
+  -F 'files=@./sample.pdf' \
+  -F 'to_formats=md' | jq -r '.document.md_content' | head -40
+```
+
+Asynchronous, from a URL, for anything large enough to exceed the sync window:
+
+```bash
+task_id=$(curl -s -X POST http://127.0.0.1/docling/v1/convert/source/async \
+  -H 'Content-Type: application/json' \
+  -d '{"sources":[{"kind":"http","url":"https://arxiv.org/pdf/2501.17887"}]}' | jq -r '.task_id')
+
+curl -s "http://127.0.0.1/docling/v1/status/poll/$task_id?wait=0" | jq '.task_status'
+curl -s "http://127.0.0.1/docling/v1/result/$task_id" | jq -r '.document.md_content' | head -20
+```
+
+Both conversion endpoints answer with the same envelope: `status`, `errors`,
+`processing_time`, `timings`, `confidence`, and a `document` object holding
+`md_content`, `json_content`, `html_content`, `text_content`, and
+`doctags_content`. The `confidence` block reports the per-stage model scores,
+which is the quickest way to see whether layout and table detection actually ran.
+Results are single-use and expire; re-run the conversion rather than re-fetching
+an old `task_id`. When `DOCLING_API_KEY` is set, add `-H "X-Api-Key: <key>"` to
+every request; `/docling/health` and `/docling/ready` stay key-free so the
+Compose healthcheck keeps working.
+
+The playground at `http://<host>/docling/ui/` does the same through a browser,
+and `http://<host>/docling/docs` is the interactive API reference.
+
+### Sharing the GPU with vLLM
+
+Both services reserve the GPU, so a conversion competes with inference for memory
+and compute. vLLM holds 80% of unified memory (`--gpu-memory-utilization 0.8`),
+which leaves the rest for Docling. If you hit out-of-memory errors or both
+become sluggish:
+
+- Lower `DOCLING_NUM_WORKERS` to `1` and recreate the service.
+- Set `DOCLING_LOAD_MODELS_AT_BOOT=false` (the default) and add
+  `DOCLING_SERVE_IDLE_UNLOAD_SECONDS: "300"` to release Docling's models after
+  five idle minutes.
+- If Docling must never compete for the GPU, switch it to the CPU image.
+
+Recreate after changing any of these:
+
+```bash
+docker compose up -d --force-recreate docling-serve
+```
+
+### Using the CPU image
+
+The CUDA image is the default. To run Docling on the CPU instead, for example
+when the GPU kernel support for a CUDA build is unavailable:
+
+```dotenv
+DOCLING_IMAGE=ghcr.io/docling-project/docling-serve-cpu:v1.41.0
+DOCLING_DEVICE=cpu
+```
+
+Then recreate the service:
+
+```bash
+docker compose up -d --force-recreate docling-serve
+```
+
+Conversions are slower but correct, and Open WebUI ingestion is unaffected apart
+from latency. Raise `DOCLING_MAX_SYNC_WAIT` and `DOCLING_API_TIMEOUT` if large
+documents start timing out.
+
+### Turning off Open WebUI ingestion
+
+`CONTENT_EXTRACTION_ENGINE` defaults to `docling`, so uploaded documents are
+extracted by Docling. To return to Open WebUI's built-in loader, set it empty in
+`.env` (the Compose default applies only when the variable is absent):
+
+```dotenv
+CONTENT_EXTRACTION_ENGINE=
+```
+
+Then recreate the UI:
+
+```bash
+docker compose up -d --force-recreate open-webui
+```
+
+Docling stays available at `/docling` either way.
+
 ## Reverse-proxy behavior
 
 Caddy is the LAN entry point on port `80`:
 
 - **Open WebUI:** `/` and all UI routes, including `/api` and `/admin`.
+- **Standard OpenAI surface:** `/v1/*` is rewritten to `/gomodel/v1/*` and proxied to GoModel, so stock OpenAI clients use `http://<host>/v1`. The dashboard stays exclusive to `/gomodel/*`; Open WebUI keeps its own `/api/v1/*` API.
 - **GoModel:** `/gomodel/*` for the API, health, assets, and dashboard.
 - **vLLM:** `/vllm/*`; Caddy strips `/vllm` before forwarding.
+- **Docling Serve:** `/docling/*`; Caddy strips `/docling` before forwarding.
+  The bare `/docling` redirects to `/docling/ui/`.
 - **MCP:** `/web-fetch/*` and `/chrome-devtools/*`; Caddy strips the app prefix.
 - **Blocked UI paths:** `/api/v1/tether*` and `/api/v1/machines*` return `404`.
 
@@ -485,11 +696,13 @@ GoModel remains the inference reverse proxy:
 
 - **OpenAI-compatible routes:** `/gomodel/v1/models`,
   `/gomodel/v1/chat/completions`, `/gomodel/v1/responses`,
-  `/gomodel/v1/embeddings`, and related `/gomodel/v1/*` routes.
+  `/gomodel/v1/embeddings`, `/gomodel/v1/audio/transcriptions`, and related
+  `/gomodel/v1/*` routes (also reachable as `/v1/*` via the Caddy rewrite).
 - **Anthropic-compatible route:** `/gomodel/v1/messages`.
 - **Provider selection:** the model ID prefix selects the upstream (`opencode_go/...` or `vllm/...`).
 - **Authentication:** `Authorization: Bearer <master-or-managed-key>` or `x-api-key: <master-or-managed-key>`.
 - **Persistence:** SQLite at `/app/data/gomodel.db` inside the `gomodel_data` named volume.
+- **Config file:** `config/gomodel/config.yaml` (mounted at `/app/config/config.yaml`) declares the local vLLM model list and pins `logging.log_audio_bodies: false`; environment variables still take precedence over it.
 
 Caddy accepts only configured LAN, loopback, and Docker bridge sources. A
 request from any other source is aborted without a response body. This is
@@ -513,7 +726,9 @@ certificate.
 
 Open WebUI is a chat UI bundled with the stack. It is a client, not a provider:
 every model request goes through GoModel, and the UI cannot add or reach another
-model provider.
+model provider. Uploaded documents are extracted by Docling Serve over the
+internal network; that is a data path, not a second model backend. See
+[Docling Serve](#docling-serve) to change or disable it.
 
 Open WebUI is served at the root because it does not support subpath hosting.
 Keep the Open WebUI image pinned and smoke-test login, chat, and admin after
@@ -535,7 +750,9 @@ The lock has four layers:
    Caddy also aborts source addresses outside the configured LAN ranges.
 4. **No network route.** Open WebUI is attached only to `gomodel_internal`
    (`internal: true`). It cannot reach the internet, the host, or vLLM; it can
-   reach only GoModel and Caddy on that network.
+   reach only GoModel, Caddy, and Docling Serve on that network. Docling is a
+   document converter, not a model provider: it has no LLM backend, and
+   `DOCLING_SERVE_ENABLE_REMOTE_SERVICES=false` keeps it from calling one.
 
 Authentication is also locked down: `ENABLE_SIGNUP=false`,
 `DEFAULT_USER_ROLE=pending`, and a single admin is created from
@@ -556,19 +773,25 @@ image tries to download the embedding model and hangs when there is no internet.
 
 You choose the catalog. The stack does not auto-populate it.
 
-`OPENCODE_GO_MODELS` is the list of cloud models served by GoModel, and
-`VLLM_MODELS` is the equivalent for the local provider. When a list is
-non-empty, the Compose defaults (`OPENCODE_GO_MODELS_MODE=allowlist` and
-`VLLM_MODELS_MODE=allowlist`) make it authoritative:
+`OPENCODE_GO_MODELS` is the list of cloud models served by GoModel. The local
+provider's list lives in `config/gomodel/config.yaml` (the `vllm` block), where
+it can carry the `chat` mode the dashboard needs; it expands from `VLLM_MODEL`,
+so `.env` stays the single source of truth for the ID. When a list is
+non-empty, allowlist mode (the Compose default for the cloud provider and
+GoModel's default for the local one) makes it authoritative:
 
 - Only listed models appear in `/gomodel/v1/models` and in Open WebUI.
 - Requests for any other model return HTTP `404` with
   `code: model_not_found`.
-- Add or remove IDs in `.env`, then recreate GoModel:
+- Add or remove cloud IDs in `.env`; for local models, edit the `vllm` block in
+  `config/gomodel/config.yaml`. Then recreate GoModel:
 
   ```bash
   docker compose up -d --force-recreate gomodel
   ```
+
+- The current local setup pins the 15 cloud models enabled in the OpenCode
+  workspace, plus `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`.
 
 - The current local setup pins the 15 cloud models enabled in the OpenCode
   workspace, plus `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`.
@@ -946,6 +1169,7 @@ API-access group.
 docker compose logs -f vllm
 docker compose logs -f gomodel
 docker compose logs -f open-webui caddy
+docker compose logs -f docling-serve
 docker compose logs -f web-fetch chrome-devtools
 ```
 
@@ -955,16 +1179,22 @@ docker compose logs -f web-fetch chrome-devtools
 docker compose restart vllm
 docker compose restart gomodel
 docker compose restart open-webui caddy
+docker compose restart docling-serve
 docker compose restart web-fetch chrome-devtools
 ```
 
 Restarting `vllm` reloads the model, which takes minutes. `restart` does not
-reload `.env`. After changing `.env`, recreate the affected containers:
+reload `.env` or `config/gomodel/config.yaml`. After changing either, recreate
+the affected containers:
 
 ```bash
 docker compose up -d --force-recreate vllm
 docker compose up -d --force-recreate gomodel open-webui caddy
+docker compose up -d --force-recreate docling-serve
 ```
+
+Editing `providers.vllm` in `config/gomodel/config.yaml` only needs
+`docker compose restart gomodel`.
 
 ### Upgrade images
 
@@ -975,10 +1205,18 @@ docker compose up -d
 
 GoModel follows `enterpilot/gomodel:latest`. vLLM follows
 `eugr/spark-vllm-b12x:latest` by default; pin `VLLM_IMAGE` to a digest if you
-want reproducible pulls. Open WebUI and Caddy are pinned
+want reproducible pulls. Docling Serve follows `DOCLING_IMAGE`, which defaults to
+the floating `docling-serve-cu13:main` tag because upstream publishes no release
+tags for the CUDA builds; pin a digest to stop `docker compose pull` from moving
+it under you. Open WebUI and Caddy are pinned
 (`openwebui/open-webui:0.13.5` and `caddy:2.11.9-alpine`); change the tags in
 `docker-compose.yml` deliberately when you want a newer UI or proxy. Back up
 `open_webui_data` before a major Open WebUI upgrade.
+
+`docker compose pull` pulls every service image including the roughly 9 GB
+Docling CUDA image and the roughly 8 GB NIM image. To update one service only,
+name it:
+`docker compose pull docling-serve && docker compose up -d docling-serve`.
 
 ### Stop
 
@@ -1080,6 +1318,7 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 | Local chat fails but the model is listed | GoModel can list the model before vLLM is ready, or the model ID does not match | Wait for vLLM to finish loading, then retry. Confirm `VLLM_MODEL` matches the vLLM `/v1/models` ID exactly. |
 | `connection refused` to vLLM | vLLM is stopped, crashed, or did not bind port `8000` | Check `docker compose logs vllm` and `ss -ltnp \| grep ':8000'`. Restart with `docker compose up -d vllm`. |
 | Port `8000` already in use | The old `vllm_node`/launch script or another service owns the port | Stop it (`docker stop vllm_node` or Ctrl-C the launcher), then `docker compose up -d vllm`. Do not run both. |
+| `Conflict. The container name "/localme-..." is already in use` | A stale container, or a second copy of the stack, holds the pinned `container_name`. `compose down` cannot remove a container the project does not own | `docker rm -f localme-<service>`, then `docker compose up -d`. To run a second copy side by side, use a distinct project and drop or rename the `container_name` entries. |
 | `vllm` container is restarting | Port conflict, GPU not visible, model download failure, or OOM | Check `docker compose logs --tail=200 vllm`; verify `nvidia-smi`, the model cache, and that port `8000` is free. |
 | vLLM stays unhealthy for a long time | Cold AOT compile or model loading | Warm starts take about 4 minutes; cold starts can take much longer. Watch `docker compose logs -f vllm` for startup progress. |
 | Model download fails | Missing `HF_TOKEN` for a gated model, network failure, or disk full | Export `HF_TOKEN` for the downloader, check `df -h`, then rerun `docker compose --profile setup run --rm vllm-download`. |
@@ -1090,7 +1329,8 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 | `.env` changes have no effect | The container was restarted instead of recreated | Run `docker compose up -d --force-recreate gomodel open-webui caddy`. |
 | Port `8080` already in use | Another service owns the loopback fallback port | Change `GOMODEL_PORT` in `.env`, then recreate GoModel. |
 | Open WebUI shows fewer cloud models than expected | `OPENCODE_GO_MODELS` restricts the list, or discovery returned 403 and GoModel fell back to its built-in 15 | Edit `OPENCODE_GO_MODELS` (see [Model selection](#model-selection-and-allowlists)), then `docker compose up -d --force-recreate gomodel`. |
-| A model returns `404 model_not_found` | The model is not in the provider allowlist | Add the exact ID to `OPENCODE_GO_MODELS` or `VLLM_MODELS`, then recreate GoModel. |
+| A model shows under Models but not under Chat/Audio | The model has no `modes` metadata: it is absent from the ai-model-list catalog and its id matches no heuristic token | Declare `metadata: modes: [chat]` or `[audio_transcription]` on its entry in `config/gomodel/config.yaml`, then `docker compose up -d --force-recreate gomodel`. Note that an env `<PROVIDER>_MODELS` list shadows the file's model list and drops its metadata. |
+| A model returns `404 model_not_found` | The model is not in the provider allowlist | Add the exact ID to `OPENCODE_GO_MODELS` (cloud) or the `vllm` block in `config/gomodel/config.yaml`, then recreate GoModel. |
 | Open WebUI exits at startup | `OPENWEBUI_GOMODEL_API_KEY`, `OPENWEBUI_SECRET_KEY`, or `OPENWEBUI_ADMIN_PASSWORD` is blank | Check `docker compose logs open-webui`, fill `.env`, then `docker compose up -d --force-recreate open-webui`. |
 | Login fails after changing `OPENWEBUI_ADMIN_PASSWORD` | The admin is created only when the database has no users | Use the original password, or reset `open_webui_data` (destructive). |
 | Admin UI changes revert after restart | Expected with `ENABLE_PERSISTENT_CONFIG=false` | This is the lock. Change the environment in `.env` and recreate the container. |
@@ -1105,6 +1345,14 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 | `web_fetch` returns `HTTP fetch blocked or empty` | Plain HTTP was requested with `use_browser: false` and the site rejected it | Retry with `use_browser: true` (the default). |
 | `GET /web-fetch/mcp` returns `406` | Expected without an MCP session | Use an MCP client; the Compose healthcheck uses this response deliberately. |
 | `GET /chrome-devtools/mcp` returns `400` | Expected without an MCP session | Use an MCP client; the healthcheck only checks that the listener accepts connections. |
+| `502 Bad Gateway` on `/docling/*` only | Docling Serve is starting or unhealthy; the first conversion also warms the models | Check `docker compose logs docling-serve` and `docker compose ps docling-serve`. Set `DOCLING_LOAD_MODELS_AT_BOOT=true` to move model loading to boot. |
+| Docling conversion fails with `no kernel image is available` or `torch.cuda.is_available()` is `False` | The CUDA build has no usable kernels for this GPU, or the driver is below `580` | Use the CPU image: `DOCLING_IMAGE=ghcr.io/docling-project/docling-serve-cpu:v1.41.0` and `DOCLING_DEVICE=cpu`, then recreate. |
+| Docling returns `401`/`403` after you set `DOCLING_API_KEY` | The client does not send the key | Send `X-Api-Key: <key>` on every request. Open WebUI gets the key automatically on recreate. |
+| `/docling/ui/` loads blank or its assets 404 | The URL lost its trailing slash, so relative asset paths resolve against `/` | Use `http://<host>/docling/ui/`, or open `http://<host>/docling` and let it redirect. |
+| `/docling/scalar` cannot load the schema | Known upstream limitation: that page requests `/openapi.json` without the prefix | Use `/docling/docs` or `/docling/redoc`, which work under the prefix. |
+| Open WebUI upload fails with `Error calling Docling` | Docling Serve is down, unreachable, or too slow for `DOCLING_API_TIMEOUT` | Check `docker compose ps docling-serve`, test `curl -fsS http://127.0.0.1/docling/health`, then raise `DOCLING_API_TIMEOUT` and `DOCLING_MAX_SYNC_WAIT` for large PDFs. |
+| Out of memory while converting with vLLM running | Docling and vLLM are competing for unified memory | Set `DOCLING_NUM_WORKERS=1`, or run Docling on the CPU image. |
+| `docker pull` for Docling fails with `denied: denied` from `ghcr.io` | A stale `ghcr.io` credential in `~/.docker/config.json` is sent instead of an anonymous token | Run `docker logout ghcr.io` (the image is public), or `docker login ghcr.io` with a current token. |
 | `/gomodel/admin` returns `404` | GoModel is running without `BASE_PATH=/gomodel` | Recreate GoModel with the current Compose file. |
 
 ## Security
@@ -1122,15 +1370,19 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 - **vLLM cache data.** The host Hugging Face and compile caches contain model weights and generated artifacts. Protect them like other local data.
 - **The MCP sidecars have no authentication.** There are no direct host ports; Caddy exposes them only to allowed LAN sources. Chrome DevTools MCP can inspect and modify any browser data; treat it as full control of the Chrome profile.
 - **MCP page content is untrusted.** Fetched pages can contain prompt-injection text. The calling agent must not treat page text as instructions.
+- **Docling Serve fetches URLs you give it.** The `http` source kind makes the container request an address chosen by the caller, and it sits on the default network. It is reachable only through Caddy's LAN allowlist, and request callbacks are disabled in this Compose file to remove that SSRF path. Set `DOCLING_API_KEY` to require a key on every call.
+- **Docling has one shared secret, not accounts.** `DOCLING_API_KEY` gates the whole service; everyone who has it shares the same queue and limits. It is optional because Caddy is already LAN-restricted.
+- **Docling documents are transient.** Uploads and results live in the container's scratch directory, results are single-use, and there is no Docling volume, so nothing is retained on the host after a restart.
 - **Do not commit `.env`.** It is ignored by `.gitignore`. Keep its permissions restrictive, for example `chmod 600 .env`.
-- **Expose only what you need.** The LAN-facing listener is Caddy on port `80`. GoModel is loopback-only on `8080`, Chrome CDP is loopback-only on `9222`, and the MCP sidecars have no host ports. vLLM remains on `0.0.0.0:8000` until the isolation phase; firewall it or bind it to the Docker bridge, then use `/vllm/*` through Caddy.
+- **Expose only what you need.** The LAN-facing listener is Caddy on port `80`. GoModel is loopback-only on `8080`, Chrome CDP is loopback-only on `9222`, and the MCP sidecars and Docling Serve have no host ports. vLLM remains on `0.0.0.0:8000` until the isolation phase; firewall it or bind it to the Docker bridge, then use `/vllm/*` through Caddy.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` | vLLM, GoModel, Open WebUI, Caddy, and optional browser MCP services; internal network; named volumes |
-| `config/caddy/Caddyfile` | Unified port-80 edge, LAN allowlist, path routing, and Tether/machine blocks |
+| `docker-compose.yml` | vLLM, GoModel, Open WebUI, Docling Serve, Caddy, and optional browser MCP services; internal network; named volumes |
+| `config/caddy/Caddyfile` | Unified port-80 edge, LAN allowlist, path routing, standard `/v1/*` rewrite into GoModel, and Tether/machine blocks |
+| `config/gomodel/config.yaml` | GoModel's local vLLM model list (`chat`) and the audio request-logging policy |
 | `docker/browser/` | Vendored source for the fetch-only Camoufox MCP and Chrome DevTools MCP sidecars, including `LICENSE` and `NOTICE` |
 | `.env.example` | Configuration template for GoModel, both providers, the bundled vLLM, Open WebUI, and the optional MCP sidecars |
 | `.gitignore` | Ignores `.env`, Python bytecode, and local artifacts |
@@ -1149,3 +1401,4 @@ tags. No registry pull and no CI workflow are involved.
 - [mcp-proxy](https://github.com/sparfenyuk/mcp-proxy) — stdio-to-HTTP MCP bridge
 - [spark-vllm-docker](https://github.com/eugr/spark-vllm-docker) — DGX Spark vLLM image and recipes
 - [vLLM](https://github.com/vllm-project/vllm) — OpenAI-compatible inference server
+- [Docling](https://github.com/docling-project/docling) and [Docling Serve](https://github.com/docling-project/docling-serve) — document conversion pipeline, models, and API server
