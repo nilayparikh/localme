@@ -241,3 +241,28 @@ providers:
             currency: USD
             input_per_mtok: 0.01
             output_per_mtok: 0
+
+# MCP gateway. Aggregates the optional browser sidecars behind one
+# authenticated endpoint at /gomodel/mcp (also exposed as /mcp through
+# Caddy), so MCP clients such as OpenCode, Claude Code, and Cursor get a
+# single key instead of direct access to the unauthenticated sidecars.
+#
+# The sidecars are profile-gated: start them with
+# `docker compose --profile browser up -d`. GoModel keeps retrying while they
+# are absent, so a browser-less stack still starts; the servers just show as
+# degraded until the sidecars are up.
+mcp:
+  enabled: true
+  servers:
+    web-fetch:
+      url: "http://web-fetch:8420/mcp"
+      transport: http
+      description: "Fetch page text and HTML with Camoufox"
+    chrome-devtools:
+      url: "http://chrome-devtools:9223/mcp"
+      transport: http
+      description: "Chrome DevTools browser automation"
+  virtual_servers:
+    browser:
+      description: "Web fetch and Chrome DevTools tools"
+      servers: [web-fetch, chrome-devtools]

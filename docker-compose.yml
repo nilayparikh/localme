@@ -201,6 +201,9 @@ services:
     environment:
       # The only model backend: GoModel's OpenAI-compatible endpoint.
       OPENAI_API_BASE_URL: http://gomodel:8080/gomodel/v1
+      # This managed key must allow only opencode_go/* and vllm/*. Open WebUI
+      # lists every model the key can see, so including opencode_embed/* would
+      # expose the embedding model in the chat picker.
       OPENAI_API_KEY: ${OPENWEBUI_GOMODEL_API_KEY:-}
       ENABLE_OPENAI_API: "true"
       ENABLE_OLLAMA_API: "false"

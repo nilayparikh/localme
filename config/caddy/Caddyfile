@@ -3,6 +3,7 @@
 # Open WebUI stays at the root because it does not support subpaths.
 # Other applications use dedicated prefixes:
 #   /v1               Standard OpenAI-compatible API (rewritten to GoModel)
+#   /mcp              GoModel MCP gateway (rewritten to GoModel)
 #   /gomodel          GoModel API, dashboard, assets, and health
 #   /vllm             vLLM OpenAI-compatible API and health
 #   /docling          Docling Serve API, docs, and playground UI
@@ -57,6 +58,17 @@
 	# dashboard and admin API remain exclusive to /gomodel/*.
 	@openai path /v1 /v1/*
 	handle @openai {
+		rewrite * /gomodel{uri}
+		reverse_proxy gomodel:8080 {
+			flush_interval -1
+		}
+	}
+
+	# GoModel MCP gateway: /mcp and /mcp/* land on /gomodel/mcp and
+	# /gomodel/mcp/*, so MCP clients use the same authenticated surface as
+	# the model API. The gateway injects upstream MCP credentials itself.
+	@mcp path /mcp /mcp/*
+	handle @mcp {
 		rewrite * /gomodel{uri}
 		reverse_proxy gomodel:8080 {
 			flush_interval -1
