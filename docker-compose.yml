@@ -3,8 +3,15 @@ name: localme
 # Long-lived services pin container_name so `docker ps` shows stable names
 # instead of <project>-<service>-1. Compose still targets them by service name
 # (ps, logs, exec, up, down), and inter-service DNS keeps using the service
-# name, so gomodel:8080 and docling-serve:5001 are unaffected. Consequences:
-# no `docker compose up --scale`, and only one copy of this stack at a time.
+# name, so gomodel:8080 and docling-serve:5001 are unaffected. Only one copy
+# of this stack can run at a time because of the pinned container names.
+#
+# Plain `docker compose up -d` starts Basalt, plus GoModel, Docling, and Caddy.
+# vLLM is commented out below because only one engine fits in the GB10's
+# unified memory at a time. To switch engines, stop the stack, swap the
+# commented engine blocks, set LOCAL_ENGINE in .env, and start again. The
+# README has the exact commands. Never run both engines.
+#
 # vllm-download is intentionally unnamed: `compose run --rm` ignores the name.
 
 services:
@@ -22,8 +29,8 @@ services:
       # Required: fail fast instead of starting without authentication.
       GOMODEL_MASTER_KEY: ${GOMODEL_MASTER_KEY:?set GOMODEL_MASTER_KEY in .env}
 
-      # Serve the dashboard and API under /gomodel. This avoids the /admin
-      # collision with Open WebUI and keeps the edge path-based.
+      # Serve the dashboard and API under /gomodel so the edge stays
+      # path-based.
       BASE_PATH: /gomodel
 
       # OpenCode Go (cloud). This stack exposes one OPENCODE_API_KEY; map it
@@ -39,12 +46,27 @@ services:
       # in config/gomodel/config.yaml. Do not pass OPENCODE_GO_MODELS here:
       # an env list replaces the YAML list and drops its metadata.
 
-      # Local vLLM. A blank base URL disables the provider. The model list
-      # and its `chat` mode live in config/gomodel/config.yaml and expand
-      # from VLLM_MODEL; an env VLLM_MODELS would shadow that list and drop
-      # the metadata, so it is intentionally not passed here.
+      # Local models. One unqualified name is served by both engines, so
+      # clients never change configuration when the active engine changes.
+      # LOCAL_ENGINE selects which provider that name redirects to; it must
+      # match the engine block that is uncommented below. The model lists and
+      # their metadata live in config/gomodel/config.yaml and expand from
+      # VLLM_MODEL, BASALT_MODEL_ALIAS, and LOCAL_MODEL_ALIAS. An env
+      # VLLM_MODELS would shadow that list and drop the metadata, so it is
+      # intentionally not passed.
+      LOCAL_MODEL_ALIAS: ${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}
+      LOCAL_ENGINE: ${LOCAL_ENGINE:-basalt}
       VLLM_BASE_URL: ${VLLM_BASE_URL:-}
       VLLM_API_KEY: ${VLLM_API_KEY:-}
+
+      # Default Basalt engine. The provider is declared in config.yaml; these
+      # values keep the endpoint and the internal credential env-driven. With a
+      # non-empty BASALT_API_KEY, a missing Basalt container only marks the
+      # provider offline; GoModel still starts and serves the other configured
+      # providers. A blank key makes GoModel skip the provider entirely.
+      BASALT_BASE_URL: ${BASALT_BASE_URL:-http://basalt:8080/v1}
+      BASALT_API_KEY: ${BASALT_API_KEY:-}
+      BASALT_MODEL_ALIAS: ${BASALT_MODEL_ALIAS:-Qwen3.8-Flash-Next}
 
       # Persist dashboard keys and usage in the named volume.
       STORAGE_TYPE: sqlite
@@ -57,23 +79,180 @@ services:
     volumes:
       - gomodel_data:/app/data
       # Model allowlists, catalog metadata and pricing (OpenCode Go, the
-      # embedding model, and vLLM), plus the audio request-logging policy.
-      # Env vars still win over anything in this file.
+      # embedding model, Basalt, and vLLM), the local-model redirect, plus the
+      # audio request-logging policy. Env vars still win over anything here.
       - ./config/gomodel/config.yaml:/app/config/config.yaml:ro
-    networks:
-      - default
-      - gomodel_internal
 
-  vllm:
-    image: ${VLLM_IMAGE:-eugr/spark-vllm-b12x:latest}
-    container_name: localme-vllm
+  # =========================================================================
+  # vLLM (optional engine) -- commented out by default.
+  #
+  # Basalt below is the active engine. To switch to vLLM:
+  #   1. docker compose down --remove-orphans
+  #   2. Set LOCAL_ENGINE=vllm in .env
+  #   3. Comment out the basalt: service below
+  #   4. Uncomment this whole block (remove the leading "# " from each line)
+  #   5. docker compose up -d --wait --wait-timeout 3600
+  #
+  # Reverse the steps to return to Basalt. Never run both engines.
+  # =========================================================================
+
+#   # Optional vLLM engine. Uncomment this whole block, comment out basalt
+#   # below, and set LOCAL_ENGINE=vllm in .env. vLLM and Basalt both need most
+#   # of the GB10's unified memory and must never run together.
+#   vllm:
+#     image: ${VLLM_IMAGE:-eugr/spark-vllm-b12x:latest}
+#     container_name: localme-vllm
+#     restart: unless-stopped
+#     # Match eugr/spark-vllm-docker solo mode. Host networking keeps the
+#     # existing GoModel endpoint at host.docker.internal:8000 and avoids
+#     # changing the proven B12X/NCCL setup. No ports or Compose networks.
+#     network_mode: host
+#     privileged: true
+#     ipc: host
+#     deploy:
+#       resources:
+#         reservations:
+#           devices:
+#             - driver: nvidia
+#               count: all
+#               capabilities: [gpu]
+#     environment:
+#       # Solo-mode bootstrap. vLLM creates process groups even for one GPU;
+#       # keep their bootstrap local.
+#       VLLM_HOST_IP: 127.0.0.1
+#       NCCL_SOCKET_IFNAME: lo
+#       NCCL_IB_DISABLE: "1"
+#       GLOO_SOCKET_IFNAME: lo
+#       TP_SOCKET_IFNAME: lo
+#       NCCL_IGNORE_CPU_AFFINITY: "1"
+#
+#       # Qwen3.8-Flash-Next-FP4 solo recipe.
+#       PYTORCH_ALLOC_CONF: "per_process_memory_fraction:0.8"
+#       VLLM_PLE_TABLE_MEMORY: disk
+#       B12X_DISK_BACKEND: io_uring
+#       CUTE_DSL_ARCH: sm_121a
+#       SAFETENSORS_FAST_GPU: "1"
+#       VLLM_WORKER_MULTIPROC_METHOD: spawn
+#       VLLM_SSM_CONV_STATE_LAYOUT: DS
+#       VLLM_USE_AOT_COMPILE: "1"
+#       VLLM_USE_MEGA_AOT_ARTIFACT: "1"
+#       VLLM_USE_V2_MODEL_RUNNER: "1"
+#       B12X_POLICY_MODE: auto
+#       VLLM_MXFP8_LM_HEAD: "1"
+#       VLLM_B12X_MOE_FP4_LAYER_MAX_INPUT_SCALE: w13
+#       VLLM_B12X_MOE_FP4_FORCE_A16: "1"
+#       B12X_W4A16_A4_PREFILL: "1"
+#
+#       # Optional auth and cache/token settings.
+#       VLLM_API_KEY: ${VLLM_API_KEY:-}
+#       HF_HOME: /root/.cache/huggingface
+#       HF_TOKEN: ${HF_TOKEN:-}
+#     # The upstream image's NVIDIA entrypoint is bypassed, matching
+#     # launch-cluster.sh's --entrypoint=. vllm serve is PID 1 so Compose
+#     # owns signals, restart, logs, and health.
+#     #
+#     # vLLM reports the first --served-model-name in responses. List the shared
+#     # alias first so OpenAI clients always see Qwen3.8-Flash-Next; the legacy
+#     # qualified ID remains accepted for direct clients.
+#     entrypoint: ["/bin/bash", "-c"]
+#     command:
+#       - |
+#         exec vllm serve "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}" \
+#           --served-model-name "${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}" \
+#             "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}" \
+#           --host 0.0.0.0 \
+#           --port 8000 \
+#           --tensor-parallel-size 1 \
+#           --pipeline-parallel-size 1 \
+#           --mamba-cache-mode align \
+#           --enable-prefix-caching \
+#           --enable-chunked-prefill \
+#           --dtype bfloat16 \
+#           --kv-cache-dtype fp8 \
+#           --quantization modelopt_mixed \
+#           --block-size 16 \
+#           --load-format b12x \
+#           --max-model-len 262144 \
+#           --max-num-seqs 8 \
+#           --max-num-batched-tokens 4096 \
+#           --speculative-config '{"method":"mtp","num_speculative_tokens":4}' \
+#           --gdn-decode-kernel b12x \
+#           --linear-backend b12x \
+#           --moe-backend b12x \
+#           --no-enable-flashinfer-autotune \
+#           --mm-encoder-tp-mode data \
+#           --reasoning-parser qwen3 \
+#           --tool-call-parser qwen3_xml \
+#           --enable-auto-tool-choice \
+#           --compilation-config '{"pass_config":{"fuse_act_quant":true}}' \
+#           --gpu-memory-utilization 0.8
+#     volumes:
+#       - ${VLLM_HF_CACHE:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
+#       - ${HOME}/.cache/vllm:/root/.cache/vllm
+#       - ${HOME}/.cache/flashinfer:/root/.cache/flashinfer
+#       - ${HOME}/.cache/b12x:/root/.cache/b12x
+#       - ${HOME}/.triton:/root/.triton
+#       - ${HOME}/.tilelang:/root/.tilelang
+#     ulimits:
+#       nofile:
+#         soft: 1048576
+#         hard: 1048576
+#       memlock: -1
+#     healthcheck:
+#       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
+#       interval: 30s
+#       timeout: 10s
+#       retries: 20
+#       start_period: 30m
+#     stop_grace_period: 2m
+#     logging:
+#       driver: json-file
+#       options:
+#         max-size: "50m"
+#         max-file: "5"
+
+  # Default Basalt engine. Plain `docker compose up -d` starts it. Basalt and
+  # vLLM both need most of the GB10's unified memory and must never run
+  # together; switch by swapping the commented engine blocks and LOCAL_ENGINE.
+  # See the README.
+  #
+  # Basalt publishes no host port. GoModel reaches it at basalt:8080 on the
+  # Compose network, and clients use GoModel's exact Qwen3.8-Flash-Next alias.
+  basalt:
+    image: ${BASALT_IMAGE:-localme/basalt:3bb4f956}
+    container_name: localme-basalt
     restart: unless-stopped
-    # Match eugr/spark-vllm-docker solo mode. Host networking keeps the
-    # existing GoModel endpoint at host.docker.internal:8000 and avoids
-    # changing the proven B12X/NCCL setup. No ports or Compose networks.
-    network_mode: host
-    privileged: true
-    ipc: host
+    build:
+      context: .
+      dockerfile: docker/basalt/Dockerfile
+      args:
+        CUDA_TAG: ${BASALT_CUDA_TAG:-13.0.3}
+        BASALT_REPO: ${BASALT_BUILD_REPO:-https://github.com/dingzhao100/basalt-arm-sm121-dgxspark.git}
+        BASALT_COMMIT: ${BASALT_BUILD_COMMIT:-3bb4f956ae0752f4d0c460d922ce24baa9fc018e}
+        # 4 is safe beside a resident local engine; see the README before raising it.
+        BASALT_BUILD_JOBS: ${BASALT_BUILD_JOBS:-4}
+    environment:
+      BASALT_MODEL_FILE: ${BASALT_MODEL_FILE:-Qwen3.8-FN-NVFP4-DQ6_K.basalt}
+      # One name for both engines: derive Basalt's alias from LOCAL_MODEL_ALIAS
+      # unless BASALT_MODEL_ALIAS is deliberately overridden.
+      BASALT_MODEL_ALIAS: ${BASALT_MODEL_ALIAS:-${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}}
+      BASALT_MAX_CONTEXT: ${BASALT_MAX_CONTEXT:-262144}
+      # Default and minimum 2. The entrypoint rejects anything below 2.
+      BASALT_PARALLEL: ${BASALT_PARALLEL:-2}
+      # int8 is the default; q4_0 is the only fallback. k8v4 and nvfp4 are not
+      # valid with this pinned fork and model pack.
+      BASALT_KV: ${BASALT_KV:-int8}
+      BASALT_API_KEY: ${BASALT_API_KEY:-}
+      # The fork's Linux UMA MemAvailable sizing. Never set this to 0.
+      BASALT_UMA_CF: "1"
+      BASALT_UMA_CAP_GIB: ${BASALT_UMA_CAP_GIB:-}
+      TZ: ${TZ:-UTC}
+    volumes:
+      # All 24,576 experts must stay resident in UMA. The pack is read-only and
+      # never copied into a writable volume.
+      - ${BASALT_MODEL_HOST_DIR:-${HOME}/models/basalt}:/models:ro
+      # Engine log, conversation cache, and learned expert placement.
+      - basalt_data:/data
     deploy:
       resources:
         reservations:
@@ -81,88 +260,24 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
-    environment:
-      # Solo-mode bootstrap. vLLM creates process groups even for one GPU;
-      # keep their bootstrap local.
-      VLLM_HOST_IP: 127.0.0.1
-      NCCL_SOCKET_IFNAME: lo
-      NCCL_IB_DISABLE: "1"
-      GLOO_SOCKET_IFNAME: lo
-      TP_SOCKET_IFNAME: lo
-      NCCL_IGNORE_CPU_AFFINITY: "1"
-
-      # Qwen3.8-Flash-Next-FP4 solo recipe.
-      PYTORCH_ALLOC_CONF: "per_process_memory_fraction:0.8"
-      VLLM_PLE_TABLE_MEMORY: disk
-      B12X_DISK_BACKEND: io_uring
-      CUTE_DSL_ARCH: sm_121a
-      SAFETENSORS_FAST_GPU: "1"
-      VLLM_WORKER_MULTIPROC_METHOD: spawn
-      VLLM_SSM_CONV_STATE_LAYOUT: DS
-      VLLM_USE_AOT_COMPILE: "1"
-      VLLM_USE_MEGA_AOT_ARTIFACT: "1"
-      VLLM_USE_V2_MODEL_RUNNER: "1"
-      B12X_POLICY_MODE: auto
-      VLLM_MXFP8_LM_HEAD: "1"
-      VLLM_B12X_MOE_FP4_LAYER_MAX_INPUT_SCALE: w13
-      VLLM_B12X_MOE_FP4_FORCE_A16: "1"
-      B12X_W4A16_A4_PREFILL: "1"
-
-      # Optional auth and cache/token settings.
-      VLLM_API_KEY: ${VLLM_API_KEY:-}
-      HF_HOME: /root/.cache/huggingface
-      HF_TOKEN: ${HF_TOKEN:-}
-    # The upstream image's NVIDIA entrypoint is bypassed, matching
-    # launch-cluster.sh's --entrypoint=. vllm serve is PID 1 so Compose
-    # owns signals, restart, logs, and health.
-    entrypoint: ["/bin/bash", "-c"]
-    command:
-      - |
-        exec vllm serve "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}" \
-          --host 0.0.0.0 \
-          --port 8000 \
-          --tensor-parallel-size 1 \
-          --pipeline-parallel-size 1 \
-          --mamba-cache-mode align \
-          --enable-prefix-caching \
-          --enable-chunked-prefill \
-          --dtype bfloat16 \
-          --kv-cache-dtype fp8 \
-          --quantization modelopt_mixed \
-          --block-size 16 \
-          --load-format b12x \
-          --max-model-len 262144 \
-          --max-num-seqs 8 \
-          --max-num-batched-tokens 4096 \
-          --speculative-config '{"method":"mtp","num_speculative_tokens":4}' \
-          --gdn-decode-kernel b12x \
-          --linear-backend b12x \
-          --moe-backend b12x \
-          --no-enable-flashinfer-autotune \
-          --mm-encoder-tp-mode data \
-          --reasoning-parser qwen3 \
-          --tool-call-parser qwen3_xml \
-          --enable-auto-tool-choice \
-          --compilation-config '{"pass_config":{"fuse_act_quant":true}}' \
-          --gpu-memory-utilization 0.8
-    volumes:
-      - ${VLLM_HF_CACHE:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
-      - ${HOME}/.cache/vllm:/root/.cache/vllm
-      - ${HOME}/.cache/flashinfer:/root/.cache/flashinfer
-      - ${HOME}/.cache/b12x:/root/.cache/b12x
-      - ${HOME}/.triton:/root/.triton
-      - ${HOME}/.tilelang:/root/.tilelang
+    # The engine pins host memory and builds CUDA graphs. Host IPC and a large
+    # memlock limit match the vLLM service and avoid sub-2 MiB shm exhaustion.
+    ipc: host
     ulimits:
       nofile:
         soft: 1048576
         hard: 1048576
       memlock: -1
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
-      interval: 30s
+      # /health answers 200 with loaded=false while the model loads, so the
+      # check requires status=ok and loaded=true. The image ships python3 but
+      # no curl.
+      test: ["CMD-SHELL", "python3 -c \"import json, urllib.request; d = json.load(urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)); raise SystemExit(0 if d.get('status') == 'ok' and d.get('loaded') is True else 1)\""]
+      interval: 15s
       timeout: 10s
-      retries: 20
-      start_period: 30m
+      # 10 minutes of grace plus 20 minutes of checks; a cold load can be slow.
+      retries: 80
+      start_period: 10m
     stop_grace_period: 2m
     logging:
       driver: json-file
@@ -172,7 +287,8 @@ services:
 
   # One-shot model downloader. Runs only with:
   #   docker compose --profile setup run --rm vllm-download
-  # It repairs cache ownership to VLLM_UID:VLLM_GID after downloading.
+  # It works whether or not the vllm service block is uncommented, and repairs
+  # cache ownership to VLLM_UID:VLLM_GID after downloading.
   vllm-download:
     image: ${VLLM_IMAGE:-eugr/spark-vllm-b12x:latest}
     profiles: ["setup"]
@@ -191,87 +307,12 @@ services:
       - ${VLLM_HF_CACHE:-${HOME}/.cache/huggingface}:/hf-cache
     restart: "no"
 
-  open-webui:
-    image: openwebui/open-webui:0.13.5
-    container_name: localme-open-webui
-    restart: unless-stopped
-    depends_on:
-      gomodel:
-        condition: service_healthy
-    environment:
-      # The only model backend: GoModel's OpenAI-compatible endpoint.
-      OPENAI_API_BASE_URL: http://gomodel:8080/gomodel/v1
-      # This managed key must allow only opencode_go/* and vllm/*. Open WebUI
-      # lists every model the key can see, so including opencode_embed/* would
-      # expose the embedding model in the chat picker.
-      OPENAI_API_KEY: ${OPENWEBUI_GOMODEL_API_KEY:-}
-      ENABLE_OPENAI_API: "true"
-      ENABLE_OLLAMA_API: "false"
-      OPENAI_API_CONFIGS: '{"0":{"enable":true}}'
-      ENABLE_FORWARD_USER_INFO_HEADERS: "true"
-
-      # RAG document ingestion: hand PDFs and Office files to Docling Serve for
-      # layout-aware extraction. No colon default, so setting
-      # CONTENT_EXTRACTION_ENGINE= (empty) in .env restores Open WebUI's default
-      # loader instead of falling back to docling. No scheme: Open WebUI adds it.
-      CONTENT_EXTRACTION_ENGINE: ${CONTENT_EXTRACTION_ENGINE-docling}
-      DOCLING_SERVER_URL: ${DOCLING_SERVER_URL:-docling-serve:5001}
-      DOCLING_API_KEY: ${DOCLING_API_KEY:-}
-      # Seconds to wait for one conversion. Raise it for large scanned PDFs.
-      DOCLING_API_TIMEOUT: ${DOCLING_API_TIMEOUT:-300}
-
-      # Environment variables win. Admin UI changes are session-only and
-      # revert on the next restart.
-      ENABLE_PERSISTENT_CONFIG: "false"
-
-      # Tether is Open WebUI's BYO-connection relay. Hide it in the UI;
-      # Caddy also blocks its endpoints.
-      ENABLE_WEBSOCKET_SUPPORT: "false"
-
-      # Authentication: create the single admin on first start; block signups.
-      WEBUI_AUTH: "true"
-      WEBUI_SECRET_KEY: ${OPENWEBUI_SECRET_KEY:-}
-      WEBUI_ADMIN_EMAIL: ${OPENWEBUI_ADMIN_EMAIL:-admin@example.com}
-      WEBUI_ADMIN_PASSWORD: ${OPENWEBUI_ADMIN_PASSWORD:-}
-      WEBUI_ADMIN_NAME: ${OPENWEBUI_ADMIN_NAME:-Admin}
-      ENABLE_SIGNUP: "false"
-      DEFAULT_USER_ROLE: pending
-
-      # No outbound internet; the internal network has no gateway anyway.
-      OFFLINE_MODE: "true"
-      ENABLE_VERSION_UPDATE_CHECK: "false"
-      ENABLE_COMMUNITY_SHARING: "false"
-
-      TZ: ${TZ:-UTC}
-    # Compose interpolates the whole file before choosing services, so `:?`
-    # guards here would block the GoModel-only bootstrap step. Check at
-    # container start instead, where only the UI container fails.
-    command:
-      - bash
-      - -c
-      - |
-        set -e
-        : "$${OPENAI_API_KEY:?OPENWEBUI_GOMODEL_API_KEY is not set in .env}"
-        : "$${WEBUI_SECRET_KEY:?OPENWEBUI_SECRET_KEY is not set in .env}"
-        : "$${WEBUI_ADMIN_PASSWORD:?OPENWEBUI_ADMIN_PASSWORD is not set in .env}"
-        exec bash start.sh
-    volumes:
-      - open_webui_data:/app/backend/data
-    networks:
-      - gomodel_internal
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/ready >/dev/null || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 30s
-
   # Docling Serve: document conversion API (PDF/Office/HTML/images to
   # Markdown, JSON, DoclingDocument) plus its playground UI. It shares the
-  # GB10 with vLLM. Caddy is its only LAN entry point at /docling; the service
-  # publishes no host port. Open WebUI reaches it on gomodel_internal for RAG
-  # ingestion, and it joins the default network so http(s) URL sources and any
-  # extra model download work.
+  # GB10 with the active local engine. Caddy is its only LAN entry point at
+  # /docling; the service
+  # publishes no host port. It joins the default network so http(s) URL
+  # sources and extra model downloads work.
   docling-serve:
     # CUDA builds currently publish only :main and sha256-* tags upstream, so
     # there is no release tag to pin. Keep :main here and pin a digest in .env
@@ -297,18 +338,17 @@ services:
       DOCLING_SERVE_ENG_LOC_NUM_WORKERS: ${DOCLING_NUM_WORKERS:-2}
       DOCLING_SERVE_ENG_LOC_SHARE_MODELS: "true"
 
-      # Lazy warm-up keeps restarts fast and lets Caddy and Open WebUI come up
-      # without waiting for the models. Set true to pay the load at boot instead
-      # of on the first conversion.
+      # Lazy warm-up keeps restarts fast and lets Caddy come up without
+      # waiting for the models. Set true to pay the load at boot instead of on
+      # the first conversion.
       DOCLING_SERVE_LOAD_MODELS_AT_BOOT: ${DOCLING_LOAD_MODELS_AT_BOOT:-false}
       # Synchronous endpoints answer 504 past this; longer than the 120s default
-      # so Open WebUI ingestion of a real PDF does not race it.
+      # so large documents do not race it.
       DOCLING_SERVE_MAX_SYNC_WAIT: ${DOCLING_MAX_SYNC_WAIT:-300}
 
       DOCLING_DEVICE: ${DOCLING_DEVICE:-cuda}
 
-      # Optional. When set, every request must carry X-Api-Key. The same value
-      # is handed to Open WebUI below.
+      # Optional. When set, every request must carry X-Api-Key.
       DOCLING_SERVE_API_KEY: ${DOCLING_API_KEY:-}
 
       # Callbacks make the server POST to a client-supplied URL. Unused here, and
@@ -338,9 +378,6 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
-    networks:
-      - default
-      - gomodel_internal
     healthcheck:
       # /health answers as soon as the app is serving; /ready also waits for the
       # models, which would make the container unhealthy for minutes on boot.
@@ -365,8 +402,6 @@ services:
     depends_on:
       gomodel:
         condition: service_healthy
-      open-webui:
-        condition: service_healthy
     ports:
       - "${CADDY_BIND_ADDR:-0.0.0.0}:${CADDY_HTTP_PORT:-80}:80"
     environment:
@@ -381,9 +416,6 @@ services:
       - ./config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
-    networks:
-      - default
-      - gomodel_internal
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost/caddy/healthz >/dev/null || exit 1"]
       interval: 10s
@@ -396,89 +428,8 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Optional browser MCP sidecars. Profile-gated so the default inference
-  # stack is unchanged. Caddy is their only LAN entry point; the services have
-  # no host ports and no authentication. Images are built locally and never
-  # pulled from a registry.
-  web-fetch:
-    profiles: ["browser"]
-    image: ${WEB_IMAGE:-web-fetch:local}
-    container_name: localme-web-fetch
-    pull_policy: never
-    build:
-      context: ./docker/browser
-      dockerfile: web/Dockerfile
-    restart: unless-stopped
-    environment:
-      TZ: ${TZ:-UTC}
-    volumes:
-      - web_fetch_data:/userdata
-    shm_size: "192m"
-    mem_limit: 2g
-    memswap_limit: 2g
-    healthcheck:
-      # GET /mcp intentionally returns 406 without an MCP session.
-      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8420/mcp)\" = 406"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 60s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  chrome-devtools:
-    profiles: ["browser"]
-    image: ${CHROME_IMAGE:-chrome-devtools:local}
-    container_name: localme-chrome-devtools
-    pull_policy: never
-    build:
-      context: ./docker/browser
-      dockerfile: chrome/Dockerfile
-    restart: unless-stopped
-    ports:
-      # CDP goes through socat inside the container: host 9222 -> 9220.
-      # CDP stays loopback-only because its WebSocket URLs cannot be safely
-      # path-proxied. Chrome MCP is exposed through Caddy instead.
-      - "127.0.0.1:${CHROME_CDP_PORT:-9222}:9220"
-    environment:
-      TZ: ${TZ:-UTC}
-      CHROME_DEBUG_PORT: "9222"
-      CDP_PROXY_PORT: "9220"
-      MCP_PORT: "9223"
-      MCP_PATH: "/mcp"
-      CHROME_DATA_DIR: "/data/chrome"
-    volumes:
-      - ${CHROME_PROFILE:-${HOME}/.local/share/localme-chrome}:/data/chrome
-    shm_size: "512m"
-    healthcheck:
-      # MCP answers 400 to a plain GET; a successful connection is enough.
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9222/json/version >/dev/null && curl -s -o /dev/null http://127.0.0.1:9223/mcp"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
 volumes:
   gomodel_data:
-  # External: holds Open WebUI chats, uploads, and accounts. Keeping it outside
-  # the Compose lifecycle means `docker compose down -v` cannot delete it.
-  # Create it once on a fresh host before the first `up`:
-  #   docker volume create localme_open_webui_data
-  open_webui_data:
-    external: true
-    name: localme_open_webui_data
-  web_fetch_data:
   caddy_data:
   caddy_config:
-
-networks:
-  gomodel_internal:
-    internal: true
+  basalt_data:

@@ -1,14 +1,11 @@
 # Unified LAN edge proxy.
 #
-# Open WebUI stays at the root because it does not support subpaths.
-# Other applications use dedicated prefixes:
+# Applications use dedicated prefixes:
 #   /v1               Standard OpenAI-compatible API (rewritten to GoModel)
-#   /mcp              GoModel MCP gateway (rewritten to GoModel)
 #   /gomodel          GoModel API, dashboard, assets, and health
+#   /basalt           Basalt dashboard, assets, and read-only data endpoints
 #   /vllm             vLLM OpenAI-compatible API and health
 #   /docling          Docling Serve API, docs, and playground UI
-#   /web-fetch        web-fetch MCP
-#   /chrome-devtools  Chrome DevTools MCP
 #   /caddy            Caddy edge health
 #
 # Port 80 only. TLS on 443 is reserved for a later phase.
@@ -27,12 +24,6 @@
 
 :80 {
 	import lan_guard
-
-	# Open WebUI's bring-your-own-connection relay and machine endpoints.
-	@blocked path /api/v1/tether* /api/v1/machines*
-	handle @blocked {
-		respond 404
-	}
 
 	# GoModel health alias under its own prefix.
 	handle /gomodel/healthz {
@@ -53,9 +44,8 @@
 	# /v1/audio/transcriptions, ... The rewrite lands them on GoModel's
 	# BASE_PATH routes, so clients use the stock base URL
 	# http://<host>/v1 with a GoModel key while the gateway keeps its
-	# keys, model allowlists, logging, and usage tracking. Open WebUI's
-	# own API lives under /api/v1, so the root /v1 prefix is free; the
-	# dashboard and admin API remain exclusive to /gomodel/*.
+	# keys, model allowlists, logging, and usage tracking. The dashboard
+	# and admin API remain exclusive to /gomodel/*.
 	@openai path /v1 /v1/*
 	handle @openai {
 		rewrite * /gomodel{uri}
@@ -64,13 +54,19 @@
 		}
 	}
 
-	# GoModel MCP gateway: /mcp and /mcp/* land on /gomodel/mcp and
-	# /gomodel/mcp/*, so MCP clients use the same authenticated surface as
-	# the model API. The gateway injects upstream MCP credentials itself.
-	@mcp path /mcp /mcp/*
-	handle @mcp {
-		rewrite * /gomodel{uri}
-		reverse_proxy gomodel:8080 {
+	# Bare /basalt has no upstream route; send it to the dashboard so its
+	# relative asset and API links resolve under the prefix.
+	handle /basalt {
+		redir * /basalt/ 308
+	}
+
+	# Basalt dashboard, assets, and its read-only data endpoints. Basalt's
+	# model API is deliberately not proxied: all inference goes through
+	# GoModel's /v1 surface.
+	@basalt_dashboard path /basalt/ /basalt/web/* /basalt/fonts/* /basalt/health /basalt/metrics /basalt/slots /basalt/api/logs
+	handle @basalt_dashboard {
+		uri strip_prefix /basalt
+		reverse_proxy basalt:8080 {
 			flush_interval -1
 		}
 	}
@@ -115,39 +111,12 @@
 		}
 	}
 
-	# MCP health checks. The MCP listeners answer 406/400 to a plain GET,
-	# so the edge exposes a simple liveness response here.
-	handle /web-fetch/healthz {
-		respond "ok" 200
-	}
-
-	handle /chrome-devtools/healthz {
-		respond "ok" 200
-	}
-
 	handle /caddy/healthz {
 		respond "ok" 200
 	}
 
-	# Web fetch MCP: /web-fetch/mcp -> web-fetch:8420/mcp
-	handle_path /web-fetch/* {
-		reverse_proxy web-fetch:8420 {
-			flush_interval -1
-		}
-	}
-
-	# Chrome DevTools MCP: /chrome-devtools/mcp -> chrome-devtools:9223/mcp
-	handle_path /chrome-devtools/* {
-		reverse_proxy chrome-devtools:9223 {
-			flush_interval -1
-		}
-	}
-
-	# Open WebUI at the root. Its /api, /admin, /static, /_app, and app routes
-	# all remain under the root as the upstream expects.
+	# No UI at the root. Dashboards live under /gomodel and /basalt.
 	handle {
-		reverse_proxy open-webui:8080 {
-			flush_interval -1
-		}
+		respond "Not Found" 404
 	}
 }

@@ -22,12 +22,14 @@ logging:
   log_audio_bodies: false
 
 providers:
-  # Local vLLM. Normally registered from VLLM_BASE_URL, but a declared
-  # provider takes precedence over the env registration of the same name,
-  # and only this file can attach model metadata. Without `modes`, the
-  # local model is absent from the ai-model-list catalog and carries no
-  # heuristic hint, so the dashboard leaves it unclassified instead of
-  # showing it under text generation.
+  # Optional vLLM engine. Commented out in docker-compose.yml by default and
+  # enabled only when LOCAL_ENGINE=vllm. vLLM uses host networking and has no
+  # host port of its own in this stack. Normally registered from VLLM_BASE_URL,
+  # but a declared provider takes precedence over the env registration of the
+  # same name, and only this file can attach model metadata. Without `modes`,
+  # the local model is absent from the ai-model-list catalog and carries no
+  # heuristic hint, so the dashboard leaves it unclassified instead of showing
+  # it under text generation.
   #
   # Variables are expanded at load time, so .env keeps driving the URL,
   # key, and model id. The list below is authoritative for this provider:
@@ -38,9 +40,58 @@ providers:
     base_url: "${VLLM_BASE_URL}"
     api_key: "${VLLM_API_KEY:-}"
     models:
+      # Legacy qualified ID kept for direct clients and older scripts.
       - id: "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}"
         metadata:
+          display_name: "Qwen3.8 Flash Next (vLLM, legacy ID)"
           modes: [chat]
+      # Same unqualified name Basalt serves, so the shared redirect and the
+      # engine's own /v1/models agree on one model name.
+      - id: "${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}"
+        metadata:
+          display_name: "Qwen3.8 Flash Next (vLLM)"
+          modes: [chat]
+    resilience:
+      # There is no automatic failover: a stopped engine should return its
+      # error immediately instead of retrying into the same outage.
+      retry:
+        max_retries: 0
+      # A breaker left open by the previous engine could fast-fail the engine
+      # that was just started, so keep it off.
+      circuit_breaker:
+        enabled: false
+
+  # Default local engine. Basalt and vLLM are mutually exclusive on the GB10,
+  # and only one Compose block is uncommented at a time. GoModel keeps this
+  # allowlisted model in its catalog whether or not the engine is up; requests
+  # fail with the provider error if it is stopped. Basalt publishes no host
+  # port: GoModel reaches it at basalt:8080 on the Compose network. This
+  # provider needs a non-empty BASALT_API_KEY: with a blank key GoModel skips
+  # the whole declaration at startup.
+  #
+  # Type openai covers Basalt's OpenAI-compatible /v1 surface. GoModel's
+  # Anthropic /v1/messages route translates into the same provider, so one
+  # block serves OpenAI, Responses, and Claude Code clients.
+  basalt:
+    type: openai
+    base_url: "${BASALT_BASE_URL:-http://basalt:8080/v1}"
+    api_key: "${BASALT_API_KEY:-}"
+    models_mode: allowlist
+    models:
+      - id: "${BASALT_MODEL_ALIAS:-Qwen3.8-Flash-Next}"
+        metadata:
+          display_name: "Qwen3.8 Flash Next (Basalt)"
+          modes: [chat]
+          context_window: 262144
+    resilience:
+      # No automatic failover. Keep retries at zero so a stopped engine fails
+      # immediately; 400 is deliberately absent from retry_on_statuses: a
+      # malformed tool call must not be replayed.
+      retry:
+        max_retries: 0
+        retry_on_statuses: [429, 502, 503, 504]
+      circuit_breaker:
+        enabled: false
 
   # OpenCode Go (cloud). This is the authoritative cloud allowlist: the
   # provider metadata carries the Go catalog names, context limits, and
@@ -242,27 +293,17 @@ providers:
             input_per_mtok: 0.01
             output_per_mtok: 0
 
-# MCP gateway. Aggregates the optional browser sidecars behind one
-# authenticated endpoint at /gomodel/mcp (also exposed as /mcp through
-# Caddy), so MCP clients such as OpenCode, Claude Code, and Cursor get a
-# single key instead of direct access to the unauthenticated sidecars.
-#
-# The sidecars are profile-gated: start them with
-# `docker compose --profile browser up -d`. GoModel keeps retrying while they
-# are absent, so a browser-less stack still starts; the servers just show as
-# degraded until the sidecars are up.
-mcp:
-  enabled: true
-  servers:
-    web-fetch:
-      url: "http://web-fetch:8420/mcp"
-      transport: http
-      description: "Fetch page text and HTML with Camoufox"
-    chrome-devtools:
-      url: "http://chrome-devtools:9223/mcp"
-      transport: http
-      description: "Chrome DevTools browser automation"
-  virtual_servers:
-    browser:
-      description: "Web fetch and Chrome DevTools tools"
-      servers: [web-fetch, chrome-devtools]
+virtual_models:
+  # One client-facing name for whichever local engine is active. This is a
+  # plain redirect, not a failover chain: GoModel sends every request to the
+  # provider named by LOCAL_ENGINE and returns that provider's error if the
+  # engine is down. Both engines serve the same unqualified name.
+  #
+  # Switch engines by swapping the commented blocks in docker-compose.yml,
+  # setting LOCAL_ENGINE=basalt or vllm in .env, and recreating GoModel. No
+  # client configuration changes.
+  - source: "${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}"
+    target: "${LOCAL_ENGINE:-basalt}/${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}"
+    # Agent requests may take minutes (tool calls, long generations).
+    timeout: 1800
+    response_header_timeout: 600

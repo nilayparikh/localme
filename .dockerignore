@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+backups
+models
+**/*.log
+**/__pycache__
+**/*.pyc
