@@ -5,9 +5,9 @@
 #
 # Credentials and endpoints stay env-driven in docker-compose.yml. This file
 # carries the provider model allowlists and metadata that env vars cannot
-# express cleanly: the local model's dashboard category, the OpenCode Go
-# catalog names, context limits and prices, the embedding provider, and the
-# audio request-logging policy.
+# express cleanly: the local models' dashboard categories, the OpenCode Go
+# catalog names, context limits and prices, the cloud and local embedding
+# providers, and the audio/embedding request-logging policies.
 #
 # Reference: https://gomodel.enterpilot.io/docs/advanced/configuration
 
@@ -20,6 +20,13 @@ logging:
   # the bytes. Requires logging.log_bodies to remain true (the default):
   # non-audio bodies keep being logged as before.
   log_audio_bodies: false
+
+  # Never store embedding request or response bodies. A single 2560-dimension
+  # vector serializes to tens of kilobytes, so routine chunk indexing would
+  # grow the SQLite database quickly. With this off, embedding entries keep
+  # their metadata, status, timing, and usage but drop both bodies. Requires
+  # logging.log_bodies to remain true, as above.
+  log_embedding_bodies: false
 
 providers:
   # Optional vLLM engine. Commented out in docker-compose.yml by default and
@@ -292,6 +299,36 @@ providers:
             currency: USD
             input_per_mtok: 0.01
             output_per_mtok: 0
+
+  # Local embedding engine. llama.cpp serves the official Qwen3-Embedding-4B
+  # Q5_K_M GGUF on the Compose default network; like Basalt, qwen-embed has no
+  # host port and Caddy has no route to it. GoModel is the only client entry
+  # point, at the standard /v1/embeddings path. The model ID keeps the provider
+  # prefix: local_embed/Qwen3-Embedding-4B.
+  #
+  # The 8192 context here must match EMBED_CONTEXT in docker-compose.yml.
+  # llama.cpp returns the model's full 2560 dimensions; the OpenAI `dimensions`
+  # parameter is not implemented server-side. Clients that need a smaller MRL
+  # dimension must truncate and renormalize the returned vector.
+  local_embed:
+    type: openai
+    base_url: "${EMBED_BASE_URL:-http://qwen-embed:8080/v1}"
+    api_key: "${EMBED_API_KEY:-}"
+    models_mode: allowlist
+    models:
+      - id: "${EMBED_MODEL_ALIAS:-Qwen3-Embedding-4B}"
+        metadata:
+          display_name: "Qwen3 Embedding 4B (local)"
+          family: qwen3
+          modes: [embedding]
+          context_window: 8192
+    resilience:
+      # Embedding calls are cheap to retry at the client, and a stopped local
+      # service should fail immediately rather than hide the outage.
+      retry:
+        max_retries: 0
+      circuit_breaker:
+        enabled: false
 
 virtual_models:
   # One client-facing name for whichever local engine is active. This is a

@@ -6,11 +6,12 @@ name: localme
 # name, so gomodel:8080 and docling-serve:5001 are unaffected. Only one copy
 # of this stack can run at a time because of the pinned container names.
 #
-# Plain `docker compose up -d` starts Basalt, plus GoModel, Docling, and Caddy.
-# vLLM is commented out below because only one engine fits in the GB10's
-# unified memory at a time. To switch engines, stop the stack, swap the
-# commented engine blocks, set LOCAL_ENGINE in .env, and start again. The
-# README has the exact commands. Never run both engines.
+# Plain `docker compose up -d` starts Basalt, the local embedding server, plus
+# GoModel, Docling, and Caddy. vLLM is commented out below because only one
+# generation engine fits in the GB10's unified memory at a time. The embedding
+# service is additive and stays internal to GoModel. To switch engines, stop
+# the stack, swap the commented engine blocks, set LOCAL_ENGINE in .env, and
+# start again. The README has the exact commands. Never run both chat engines.
 #
 # vllm-download is intentionally unnamed: `compose run --rm` ignores the name.
 
@@ -68,6 +69,14 @@ services:
       BASALT_API_KEY: ${BASALT_API_KEY:-}
       BASALT_MODEL_ALIAS: ${BASALT_MODEL_ALIAS:-Qwen3.8-Flash-Next}
 
+      # Local embeddings. The provider is declared in config.yaml; the service
+      # is reachable at qwen-embed:8080 on the Compose network, and the
+      # credential must match qwen-embed. Like Basalt, it has no host port and
+      # no Caddy route.
+      EMBED_BASE_URL: ${EMBED_BASE_URL:-http://qwen-embed:8080/v1}
+      EMBED_API_KEY: ${EMBED_API_KEY:?set EMBED_API_KEY in .env}
+      EMBED_MODEL_ALIAS: ${EMBED_MODEL_ALIAS:-Qwen3-Embedding-4B}
+
       # Persist dashboard keys and usage in the named volume.
       STORAGE_TYPE: sqlite
       SQLITE_PATH: /app/data/gomodel.db
@@ -78,9 +87,10 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - gomodel_data:/app/data
-      # Model allowlists, catalog metadata and pricing (OpenCode Go, the
-      # embedding model, Basalt, and vLLM), the local-model redirect, plus the
-      # audio request-logging policy. Env vars still win over anything here.
+      # Model allowlists, catalog metadata and pricing (OpenCode Go, the cloud
+      # and local embedding models, Basalt, and vLLM), the local-model redirect,
+      # plus the audio and embedding request-logging policies. Env vars still
+      # win over anything here.
       - ./config/gomodel/config.yaml:/app/config/config.yaml:ro
 
   # =========================================================================
@@ -284,6 +294,67 @@ services:
       options:
         max-size: "50m"
         max-file: "5"
+
+  # Local embedding server. llama.cpp maps the official Qwen3-Embedding-4B
+  # Q5_K_M GGUF read-only and exposes only the OpenAI-compatible embeddings
+  # API. Like Basalt, it joins the Compose default network with no host port
+  # and no Caddy route. GoModel reaches it at qwen-embed:8080 and exposes it at
+  # /v1/embeddings under the local_embed provider. On a cold boot, start Basalt
+  # first so it can size its expert cache before this service loads; see the
+  # README.
+  qwen-embed:
+    image: ${EMBED_IMAGE:-localme/embed:1579b025}
+    container_name: localme-qwen-embed
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: docker/embed/Dockerfile
+      args:
+        CUDA_TAG: ${EMBED_CUDA_TAG:-13.0.3}
+        LLAMA_REPO: ${EMBED_BUILD_REPO:-https://github.com/ggml-org/llama.cpp.git}
+        LLAMA_COMMIT: ${EMBED_BUILD_COMMIT:-1579b02545274244eb159d204218d8dfab37baf0}
+        LLAMA_CUDA_ARCH: ${EMBED_CUDA_ARCH:-121}
+        # 4 is safe beside a resident Basalt engine; see the README before
+        # raising it.
+        LLAMA_BUILD_JOBS: ${EMBED_BUILD_JOBS:-4}
+    environment:
+      EMBED_MODEL_FILE: ${EMBED_MODEL_FILE:-Qwen3-Embedding-4B-Q5_K_M.gguf}
+      EMBED_MODEL_ALIAS: ${EMBED_MODEL_ALIAS:-Qwen3-Embedding-4B}
+      # Internal credential required by the entrypoint and used by GoModel.
+      EMBED_API_KEY: ${EMBED_API_KEY:?set EMBED_API_KEY in .env}
+      # 8k is enough for document chunks and keeps the KV cache small. The
+      # model itself supports 32k; raise this deliberately, not by default.
+      EMBED_CONTEXT: ${EMBED_CONTEXT:-8192}
+      EMBED_UBATCH: ${EMBED_UBATCH:-8192}
+      EMBED_PARALLEL: ${EMBED_PARALLEL:-1}
+      EMBED_GPU_LAYERS: ${EMBED_GPU_LAYERS:-99}
+      EMBED_POOLING: ${EMBED_POOLING:-last}
+      TZ: ${TZ:-UTC}
+    volumes:
+      # The GGUF is memory-mapped read-only; it is never copied into a writable
+      # volume and no preallocation is used.
+      - ${EMBED_MODEL_HOST_DIR:-${HOME}/models/embedding}:/models:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      # llama.cpp leaves /health public, so the probe does not need the
+      # internal key. It returns 503 while the model is still loading.
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 2m
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # One-shot model downloader. Runs only with:
   #   docker compose --profile setup run --rm vllm-download
