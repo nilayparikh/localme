@@ -47,14 +47,16 @@ providers:
     base_url: "${VLLM_BASE_URL}"
     api_key: "${VLLM_API_KEY:-}"
     models:
-      # Legacy qualified ID kept for direct clients and older scripts.
-      - id: "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}"
+      # Qualified ID kept for direct clients and older scripts. VLLM_MODEL is
+      # the canonical Hugging Face path used to load the model; this served
+      # alias is the lowercase API-facing name.
+      - id: "${VLLM_SERVED_MODEL:-nvidia/qwen3.8-flash-next-fp4-local}"
         metadata:
-          display_name: "Qwen3.8 Flash Next (vLLM, legacy ID)"
+          display_name: "Qwen3.8 Flash Next (vLLM, qualified ID)"
           modes: [chat]
       # Same unqualified name Basalt serves, so the shared redirect and the
       # engine's own /v1/models agree on one model name.
-      - id: "${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}"
+      - id: "${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}"
         metadata:
           display_name: "Qwen3.8 Flash Next (vLLM)"
           modes: [chat]
@@ -85,7 +87,7 @@ providers:
     api_key: "${BASALT_API_KEY:-}"
     models_mode: allowlist
     models:
-      - id: "${BASALT_MODEL_ALIAS:-Qwen3.8-Flash-Next}"
+      - id: "${BASALT_MODEL_ALIAS:-qwen3.8-flash-next}"
         metadata:
           display_name: "Qwen3.8 Flash Next (Basalt)"
           modes: [chat]
@@ -304,7 +306,7 @@ providers:
   # Q5_K_M GGUF on the Compose default network; like Basalt, qwen-embed has no
   # host port and Caddy has no route to it. GoModel is the only client entry
   # point, at the standard /v1/embeddings path. The model ID keeps the provider
-  # prefix: local_embed/Qwen3-Embedding-4B.
+  # prefix: local_embed/qwen3-embedding-4b.
   #
   # The 8192 context here must match EMBED_CONTEXT in docker-compose.yml.
   # llama.cpp returns the model's full 2560 dimensions; the OpenAI `dimensions`
@@ -316,7 +318,7 @@ providers:
     api_key: "${EMBED_API_KEY:-}"
     models_mode: allowlist
     models:
-      - id: "${EMBED_MODEL_ALIAS:-Qwen3-Embedding-4B}"
+      - id: "${EMBED_MODEL_ALIAS:-qwen3-embedding-4b}"
         metadata:
           display_name: "Qwen3 Embedding 4B (local)"
           family: qwen3
@@ -339,8 +341,8 @@ virtual_models:
   # Switch engines by swapping the commented blocks in docker-compose.yml,
   # setting LOCAL_ENGINE=basalt or vllm in .env, and recreating GoModel. No
   # client configuration changes.
-  - source: "${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}"
-    target: "${LOCAL_ENGINE:-basalt}/${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}"
+  - source: "${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}"
+    target: "${LOCAL_ENGINE:-basalt}/${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}"
     # Agent requests may take minutes (tool calls, long generations).
     timeout: 1800
     response_header_timeout: 600

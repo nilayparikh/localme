@@ -18,7 +18,7 @@ Docker Compose stack with a single LAN entry point on **port `80`**. Caddy front
 - **vLLM** (optional local engine, commented out by default) using the [`eugr/spark-vllm-docker`](https://github.com/eugr/spark-vllm-docker) Single Spark Qwen3.8 Flash Next FP4 Local recipe
 - **Qwen3-Embedding-4B** (always-on local embeddings through llama.cpp, internal-only, no fixed memory preallocation)
 
-GoModel is the reverse proxy / AI gateway for five upstream providers: OpenCode Go chat, its embedding endpoint, the local Qwen3-Embedding-4B service, and the two local generation engines. vLLM and Basalt are mutually exclusive: only one runs at a time, and Basalt is what plain `docker compose up -d` starts. Both engines serve the same `Qwen3.8-Flash-Next` model name, and GoModel redirects that name to the engine selected by `LOCAL_ENGINE`, so clients never change configuration when you switch. Switching is manual: swap the commented engine blocks in `docker-compose.yml`, set `LOCAL_ENGINE`, and restart. There is no automatic failover. The embedding service is additive: llama.cpp memory-maps a quantized GGUF and stays around 5 GiB resident beside Basalt, with no GPU-memory percentage reservation. Docling Serve converts PDFs, Office documents, HTML, and images into Markdown, JSON, or `DoclingDocument`; it is usable directly at `/docling`.
+GoModel is the reverse proxy / AI gateway for five upstream providers: OpenCode Go chat, its embedding endpoint, the local Qwen3-Embedding-4B service, and the two local generation engines. vLLM and Basalt are mutually exclusive: only one runs at a time, and Basalt is what plain `docker compose up -d` starts. Both engines serve the same `qwen3.8-flash-next` model name, and GoModel redirects that name to the engine selected by `LOCAL_ENGINE`, so clients never change configuration when you switch. Switching is manual: swap the commented engine blocks in `docker-compose.yml`, set `LOCAL_ENGINE`, and restart. There is no automatic failover. The embedding service is additive: llama.cpp memory-maps a quantized GGUF and stays around 5 GiB resident beside Basalt, with no GPU-memory percentage reservation. Docling Serve converts PDFs, Office documents, HTML, and images into Markdown, JSON, or `DoclingDocument`; it is usable directly at `/docling`.
 
 ## Scope
 
@@ -27,7 +27,7 @@ GoModel is the reverse proxy / AI gateway for five upstream providers: OpenCode 
 | Caddy edge on port `80` for inference and document conversion | Public internet ingress |
 | GoModel container behind Caddy | Building a custom vLLM image |
 | OpenCode Go provider | Multi-node vLLM or multiple local generation models |
-| Bundled Basalt serving the shared `Qwen3.8-Flash-Next` name | Running vLLM and Basalt at the same time |
+| Bundled Basalt serving the shared `qwen3.8-flash-next` name | Running vLLM and Basalt at the same time |
 | Local Qwen3-Embedding-4B served by llama.cpp, internal to GoModel | Direct LAN access to the embedding service |
 | Optional vLLM engine, commented out in Compose by default | Additional upstream providers (OpenAI, Gemini, Ollama, OpenRouter, etc.) |
 | Docling Serve container behind Caddy | TLS on port `443` (reserved for a later phase) |
@@ -78,12 +78,12 @@ GoModel selects the upstream from the model ID prefix:
 
 - `opencode_go/<model-id>` → OpenCode Go chat
 - `opencode_embed/<model-id>` → OpenCode Go embeddings
-- `local_embed/Qwen3-Embedding-4B` → local llama.cpp embeddings (internal-only service)
-- `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local` → optional local vLLM (legacy ID)
-- `basalt/Qwen3.8-Flash-Next` → default local Basalt engine
-- `Qwen3.8-Flash-Next` → plain redirect to `LOCAL_ENGINE`: `basalt/Qwen3.8-Flash-Next` by default, `vllm/Qwen3.8-Flash-Next` after switching
+- `local_embed/qwen3-embedding-4b` → local llama.cpp embeddings (internal-only service)
+- `vllm/nvidia/qwen3.8-flash-next-fp4-local` → optional local vLLM (qualified ID)
+- `basalt/qwen3.8-flash-next` → default local Basalt engine
+- `qwen3.8-flash-next` → plain redirect to `LOCAL_ENGINE`: `basalt/qwen3.8-flash-next` by default, `vllm/qwen3.8-flash-next` after switching
 
-GoModel also accepts the unqualified upstream ID, but the qualified form is what `/gomodel/v1/models` returns and is what this README uses. The deliberate exception is the exact `Qwen3.8-Flash-Next` alias: a single-target GoModel virtual model redirects it to the provider named by `LOCAL_ENGINE`, so clients do not have to know which local engine is active. Both engines serve that same unqualified name, which keeps the response `model` field consistent. There is no automatic failover: if the active engine is stopped, the request fails instead of silently using the other one.
+GoModel also accepts the unqualified upstream ID, but the qualified form is what `/gomodel/v1/models` returns and is what this README uses. The deliberate exception is the exact `qwen3.8-flash-next` alias: a single-target GoModel virtual model redirects it to the provider named by `LOCAL_ENGINE`, so clients do not have to know which local engine is active. Both engines serve that same unqualified name, which keeps the response `model` field consistent. There is no automatic failover: if the active engine is stopped, the request fails instead of silently using the other one.
 
 The bundled vLLM uses host networking and listens on port `8000`. GoModel
 reaches it at `http://host.docker.internal:8000/v1`; Caddy reaches it at
@@ -125,7 +125,7 @@ LAN IP.
 | GoModel — Anthropic-compatible client | `http://<host>/gomodel` | Base URL has no `/v1`; Claude Code appends `/v1/messages`. |
 | GoModel — dashboard | `http://<host>/gomodel/admin/dashboard` | Nested under the GoModel prefix. |
 | vLLM — via Caddy | `http://<host>/vllm/v1` | `/vllm` is stripped before forwarding to vLLM. |
-| Basalt — inference via GoModel | `http://<host>/v1` | Use model ID `Qwen3.8-Flash-Next`. Basalt has no host port; inference is only through GoModel. |
+| Basalt — inference via GoModel | `http://<host>/v1` | Use model ID `qwen3.8-flash-next`. Basalt has no host port; inference is only through GoModel. |
 | Basalt — dashboard | `http://<host>/basalt/` | Hardware, speed, slots, experts, and logs. Enter `BASALT_API_KEY` when prompted. Monitoring only; Basalt's model API is not proxied. |
 | Basalt health | `http://<host>/basalt/health` | Dashboard health; no key required. |
 | Docling — API base | `http://<host>/docling` | Clients append `/v1/convert/source`, `/v1/convert/file`, `/v1/status/poll/{id}`, `/v1/result/{id}`, etc. |
@@ -149,11 +149,11 @@ Path rules:
 - Basalt has no host port. Caddy exposes only its dashboard, assets, health,
   and key-protected read-only data endpoints under `/basalt/*`; Basalt's
   model API is not proxied, so inference stays on `/v1` through GoModel with
-  the unqualified `Qwen3.8-Flash-Next` alias (or the qualified
-  `basalt/Qwen3.8-Flash-Next` ID). The bare `/basalt` redirects to `/basalt/`
+  the unqualified `qwen3.8-flash-next` alias (or the qualified
+  `basalt/qwen3.8-flash-next` ID). The bare `/basalt` redirects to `/basalt/`
   so the dashboard's relative asset and API URLs resolve.
 - Local embeddings use the same `/v1` surface at `/v1/embeddings` and model ID
-  `local_embed/Qwen3-Embedding-4B`. The `qwen-embed` container publishes no
+  `local_embed/qwen3-embedding-4b`. The `qwen-embed` container publishes no
   host port and has no Caddy route, exactly like Basalt. Use the GoModel master
   key or a managed key scoped to `local_embed/*`; the upstream `EMBED_API_KEY`
   never leaves the Docker host.
@@ -207,21 +207,26 @@ Existing `.env` files that still use `OPENCODE_GO_API_KEY` keep working: Compose
 
 | Variable | Required | What to put there |
 |---|---|---|
-| `LOCAL_MODEL_ALIAS` | No | The one name clients send to GoModel, whichever engine is active. Defaults to `Qwen3.8-Flash-Next`. Both engines serve it and the GoModel redirect uses it. Change it here to rename the local model everywhere; clients do not change when you switch engines. |
+| `LOCAL_MODEL_ALIAS` | No | The one name clients send to GoModel, whichever engine is active. Defaults to `qwen3.8-flash-next`. Both engines serve it and the GoModel redirect uses it. Change it here to rename the local model everywhere; clients do not change when you switch engines. |
 | `LOCAL_ENGINE` | No | Which local provider the shared name redirects to: `basalt` (default) or `vllm`. It must match the engine block that is uncommented in `docker-compose.yml`. There is no automatic failover. |
+
+Client-facing model IDs are lowercase with hyphens instead of CamelCase;
+version dots are retained (`qwen3.8-flash-next`). Display names and upstream
+repository or file names keep their original casing.
 
 ### vLLM (optional local engine)
 
 The `vllm` service is commented out in `docker-compose.yml` by default. Plain
 `docker compose up -d` starts Basalt, not vLLM. The bundled image is started
-with `--served-model-name` for both `VLLM_MODEL` and `LOCAL_MODEL_ALIAS`, so
-direct clients can keep the legacy qualified ID while GoModel redirects the
-shared name to whichever engine `LOCAL_ENGINE` selects.
+with `--served-model-name` for both `VLLM_SERVED_MODEL` and
+`LOCAL_MODEL_ALIAS`, so direct clients can use the qualified ID while GoModel
+redirects the shared name to whichever engine `LOCAL_ENGINE` selects.
 
 | Variable | Required | What to put there |
 |---|---|---|
 | `VLLM_BASE_URL` | Yes, for local | The vLLM OpenAI-compatible endpoint, including `/v1`. The bundled vLLM uses host networking, so use `http://host.docker.internal:8000/v1` on this Spark. For an external vLLM, use `http://<vllm-host-or-ip>:8000/v1`. |
-| `VLLM_MODEL` | Yes, for local | The legacy qualified ID served by the bundled service, currently `nvidia/Qwen3.8-Flash-Next-FP4-Local`. The service also serves `LOCAL_MODEL_ALIAS`. GoModel's local model list wraps this value (`config/gomodel/config.yaml`), so it stays the single source of truth for the legacy ID. |
+| `VLLM_MODEL` | Yes, for local | Canonical Hugging Face repo path used to download and load the model, currently `nvidia/Qwen3.8-Flash-Next-FP4-Local`. Keep the upstream casing; this is not the API-facing model ID. |
+| `VLLM_SERVED_MODEL` | No | Lowercase API-facing qualified ID served by vLLM and listed in GoModel. Defaults to `nvidia/qwen3.8-flash-next-fp4-local`. |
 | `VLLM_MODELS_MODE` | No | No longer read. The local list and its `chat` mode live in `config/gomodel/config.yaml`; an env `VLLM_MODELS` would shadow them and drop the metadata. |
 | `VLLM_IMAGE` | No | Image for the bundled vLLM service and the one-shot downloader. Defaults to `eugr/spark-vllm-b12x:latest`; pin the digest for reproducibility. |
 | `VLLM_HF_CACHE` | No | Host path for the shared Hugging Face cache. Defaults to `$HOME/.cache/huggingface`. If set, use an absolute path. |
@@ -279,7 +284,7 @@ service.
 | `EMBED_BUILD_JOBS` | No | Compile jobs. Defaults to `4`, safe beside resident Basalt; raise it only after stopping the active engine. |
 | `EMBED_MODEL_HOST_DIR` | No | Host directory containing the GGUF. Defaults to `$HOME/models/embedding`; mounted read-only at `/models`. |
 | `EMBED_MODEL_FILE` | No | GGUF file name. Defaults to `Qwen3-Embedding-4B-Q5_K_M.gguf`. Q4_K_M is the lower-memory fallback; Q8_0 is the higher-quality option. |
-| `EMBED_MODEL_ALIAS` | No | Served model ID, both at llama.cpp and through GoModel (`local_embed/<id>`). Defaults to `Qwen3-Embedding-4B`. |
+| `EMBED_MODEL_ALIAS` | No | Served model ID, both at llama.cpp and through GoModel (`local_embed/<id>`). Defaults to `qwen3-embedding-4b`. |
 | `EMBED_API_KEY` | Yes | Internal credential shared by GoModel and qwen-embed. Generate one with `openssl rand -hex 32`; the service has no host port. |
 | `EMBED_BASE_URL` | No | GoModel-to-embedding endpoint. Defaults to `http://qwen-embed:8080/v1`; keep the `/v1` suffix. |
 | `EMBED_CONTEXT` / `EMBED_UBATCH` | No | Server context and physical batch, both default `8192`. The provider's `context_window` in `config/gomodel/config.yaml` must match `EMBED_CONTEXT`. |
@@ -354,7 +359,7 @@ environment variables still win).
   docker compose up -d --force-recreate gomodel caddy
   ```
 
-- **vLLM service settings:** changes to `VLLM_IMAGE`, `VLLM_MODEL`, `VLLM_HF_CACHE`, or `VLLM_API_KEY` require the `vllm` block to be uncommented. Then `docker compose up -d --force-recreate vllm gomodel`. This reloads the model.
+- **vLLM service settings:** changes to `VLLM_IMAGE`, `VLLM_MODEL`, `VLLM_SERVED_MODEL`, `VLLM_HF_CACHE`, or `VLLM_API_KEY` require the `vllm` block to be uncommented. Then `docker compose up -d --force-recreate vllm gomodel`. This reloads the model and refreshes the served aliases.
 - **Managed client keys and usage:** the GoModel dashboard at
   `/gomodel/admin/dashboard`. These are stored in the `gomodel_data` volume,
   not in `.env`.
@@ -387,7 +392,7 @@ OPENCODE_API_KEY='sk-example#value'
 3. Confirm the shared local model name and Basalt values in `.env`:
 
    ```dotenv
-   LOCAL_MODEL_ALIAS=Qwen3.8-Flash-Next
+   LOCAL_MODEL_ALIAS=qwen3.8-flash-next
    BASALT_IMAGE=localme/basalt:3bb4f956
    BASALT_API_KEY=...
    EMBED_IMAGE=localme/embed:1579b025
@@ -457,10 +462,10 @@ OPENCODE_API_KEY='sk-example#value'
     ```
 
     Expected: one `opencode_go/*` ID per model in the `opencode_go` block,
-    `opencode_embed/qwen3-embedding-8b`, `local_embed/Qwen3-Embedding-4B`,
-    `basalt/Qwen3.8-Flash-Next`, both vLLM entries
-    (`nvidia/Qwen3.8-Flash-Next-FP4-Local` and `Qwen3.8-Flash-Next`), and the
-    virtual alias `Qwen3.8-Flash-Next`. The vLLM entries stay listed while
+    `opencode_embed/qwen3-embedding-8b`, `local_embed/qwen3-embedding-4b`,
+    `basalt/qwen3.8-flash-next`, both vLLM entries
+    (`nvidia/qwen3.8-flash-next-fp4-local` and `qwen3.8-flash-next`), and the
+    virtual alias `qwen3.8-flash-next`. The vLLM entries stay listed while
     vLLM is stopped. See
     [Model selection](#model-selection-and-allowlists) to change the list.
 
@@ -472,7 +477,7 @@ OPENCODE_API_KEY='sk-example#value'
       -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
       -H "Content-Type: application/json" \
       -d '{
-        "model": "Qwen3.8-Flash-Next",
+        "model": "qwen3.8-flash-next",
         "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
         "max_tokens": 512
       }' | jq
@@ -489,7 +494,7 @@ OPENCODE_API_KEY='sk-example#value'
     curl -fsS http://127.0.0.1/v1/embeddings \
       -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
       -H "Content-Type: application/json" \
-      -d '{"model":"local_embed/Qwen3-Embedding-4B","input":"hello"}' \
+      -d '{"model":"local_embed/qwen3-embedding-4b","input":"hello"}' \
       | jq '.data[0].embedding | length'
     ```
 
@@ -553,11 +558,11 @@ curl -fsS http://127.0.0.1/vllm/v1/models | jq -r '.data[].id'
 Expected:
 
 ```text
-nvidia/Qwen3.8-Flash-Next-FP4-Local
-Qwen3.8-Flash-Next
+nvidia/qwen3.8-flash-next-fp4-local
+qwen3.8-flash-next
 ```
 
-The service is started with `--served-model-name` for both IDs, so the legacy
+The service is started with `--served-model-name` for both IDs, so the
 qualified name keeps working while GoModel redirects the shared unqualified
 name to whichever engine `LOCAL_ENGINE` selects. The model is loaded once;
 GoModel reaches it at `http://host.docker.internal:8000/v1`.
@@ -575,15 +580,20 @@ The bundled image is the default for the optional service. To use a vLLM running
 2. Set `VLLM_BASE_URL` to the external endpoint, for example
    `http://<vllm-host-or-ip>:8000/v1`, and `CADDY_VLLM_UPSTREAM` to
    `<vllm-host-or-ip>:8000`.
-3. Make sure the external vLLM listens on `0.0.0.0` (not only `127.0.0.1`) and
+3. Make the external server serve both IDs: the shared `LOCAL_MODEL_ALIAS`
+   (`qwen3.8-flash-next` by default) and the qualified ID in
+   `VLLM_SERVED_MODEL` (`nvidia/qwen3.8-flash-next-fp4-local` by default). Add
+   both to `--served-model-name`, or set `VLLM_SERVED_MODEL` to the qualified
+   ID the external server actually serves.
+4. Make sure the external vLLM listens on `0.0.0.0` (not only `127.0.0.1`) and
    that its firewall allows the connection from the Spark.
-4. Set `VLLM_API_KEY` to the same value as the external server if it uses
+5. Set `VLLM_API_KEY` to the same value as the external server if it uses
    `--api-key`.
-5. Ensure only one process owns port `8000` on the Spark.
+6. Ensure only one process owns port `8000` on the Spark.
 
 ## Basalt engine (default)
 
-Basalt is the default local engine for the shared Qwen3.8-Flash-Next model.
+Basalt is the default local engine for the shared `qwen3.8-flash-next` model.
 Plain `docker compose up -d` starts it; the vLLM block is commented out.
 Basalt and vLLM both need most of the GB10's unified memory and must never run
 together. Basalt has no host port; GoModel is its only client entry point.
@@ -695,7 +705,7 @@ block, uncomment `basalt`, and repeat steps 1 and 4 with
 `--wait-timeout 1800`.
 
 There is no automatic failover. If the active engine is stopped, requests to
-`Qwen3.8-Flash-Next` fail with the provider error; start the engine or switch
+`qwen3.8-flash-next` fail with the provider error; start the engine or switch
 back. GoModel is recreated by `docker compose up -d` when `LOCAL_ENGINE`
 changes, so no separate restart is needed.
 
@@ -737,12 +747,12 @@ docker exec localme-basalt python3 -c \
 set -a; . ./.env; set +a
 curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   http://127.0.0.1/gomodel/v1/models | jq -r '.data[].id' \
-  | grep -E '^(basalt/|Qwen3\.8-Flash-Next$)'
+  | grep -E '^(basalt/|qwen3\.8-flash-next$)'
 ```
 
 Expected: health is `healthy`; the JSON says `"status": "ok"` and
-`"loaded": true`; the model list contains `basalt/Qwen3.8-Flash-Next`, both
-vLLM entries, and the unqualified `Qwen3.8-Flash-Next` virtual model.
+`"loaded": true`; the model list contains `basalt/qwen3.8-flash-next`, both
+vLLM entries, and the unqualified `qwen3.8-flash-next` virtual model.
 
 Chat and tool calls go through the normal GoModel surface:
 
@@ -752,7 +762,7 @@ curl -fsS http://127.0.0.1/v1/chat/completions \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Qwen3.8-Flash-Next",
+    "model": "qwen3.8-flash-next",
     "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
     "max_tokens": 512
   }' | jq
@@ -772,7 +782,7 @@ curl -fsS http://127.0.0.1/gomodel/v1/messages \
   -H "anthropic-version: 2023-06-01" \
   -H "content-type: application/json" \
   -d '{
-    "model": "Qwen3.8-Flash-Next",
+    "model": "qwen3.8-flash-next",
     "max_tokens": 64,
     "messages": [{"role": "user", "content": "Say hi"}]
   }' | jq
@@ -841,8 +851,8 @@ switch; a conversion running during the switch can. Let it finish, or lower
 | Health stays `starting` for a long time | The model is still loading, or the container is restarting | Follow `docker compose logs -f basalt`; a cold load is slower than a warm one. |
 | `experts live in VRAM` is below 100% or `file (SSD)` is nonzero | Not enough free UMA, or the UMA patch is off | Stop vLLM/other GPU work, verify `MemAvailable >= 75 GiB`, keep `BASALT_UMA_CF=1`, and restart Basalt. |
 | `400` on a tool call | The fork's intermittent tool-call issue, more likely at 4 slots | Keep `BASALT_PARALLEL=2`. GoModel does not retry `400`; retrying a malformed call would not help. |
-| Calls to `Qwen3.8-Flash-Next` fail with an upstream error, but the model is listed | The active engine is stopped, still loading, or unreachable | Wait for health and retry. There is no automatic failover; start the intended engine or follow [Switching engines](#switching-engines). |
-| `/gomodel/v1/models` has no `basalt/...` or `Qwen3.8-Flash-Next` | `BASALT_API_KEY` is blank, so GoModel skipped the provider declaration at startup | Set `BASALT_API_KEY` in `.env`, then `docker compose up -d --force-recreate gomodel`. |
+| Calls to `qwen3.8-flash-next` fail with an upstream error, but the model is listed | The active engine is stopped, still loading, or unreachable | Wait for health and retry. There is no automatic failover; start the intended engine or follow [Switching engines](#switching-engines). |
+| `/gomodel/v1/models` has no `basalt/...` or `qwen3.8-flash-next` | `BASALT_API_KEY` is blank, so GoModel skipped the provider declaration at startup | Set `BASALT_API_KEY` in `.env`, then `docker compose up -d --force-recreate gomodel`. |
 | Both `localme-vllm` and `localme-basalt` are running | An engine block was uncommented and started before the other was stopped | Run `docker compose down --remove-orphans`, keep only one engine block uncommented, set `LOCAL_ENGINE` to match, then `docker compose up -d --wait`. |
 | Engine start times out or runs out of memory | Another process still holds UMA, or the old engine was not fully stopped | Check `docker stats`, `nvidia-smi`, and `free -h`; wait for `MemAvailable` to reach 75 GiB (Basalt) or 95 GiB (vLLM) before starting. |
 
@@ -884,7 +894,7 @@ The official GGUF sizes are:
 | Q6_K | 3.08 GiB | ~4.8–5.3 GiB | Small quality step |
 | Q8_0 | 3.99 GiB | ~5.7–6.2 GiB | Best quality if memory is not tight |
 
-The served model is `Qwen3-Embedding-4B` with 2560 output dimensions. The
+The served model is `qwen3-embedding-4b` with 2560 output dimensions. The
 server context is 8192 by default even though the base model supports 32k; 8k
 keeps KV/compute memory small, and raising `EMBED_CONTEXT` also requires
 raising the provider's `context_window` in `config/gomodel/config.yaml`.
@@ -912,7 +922,7 @@ The entrypoint launches:
 ```text
 llama-server -m /models/$EMBED_MODEL_FILE \
   --host 0.0.0.0 --port 8080 \
-  --alias Qwen3-Embedding-4B \
+  --alias qwen3-embedding-4b \
   --embedding --pooling last \
   -c 8192 -ub 8192 -np 1 -ngl 99 \
   --load-mode mmap --no-warmup --no-webui \
@@ -931,7 +941,7 @@ set -a; . ./.env; set +a
 curl -fsS http://127.0.0.1/v1/embeddings \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"local_embed/Qwen3-Embedding-4B","input":"hello"}' \
+  -d '{"model":"local_embed/qwen3-embedding-4b","input":"hello"}' \
   | jq '.data[0].embedding | length'       # 2560
 ```
 
@@ -1109,7 +1119,7 @@ GoModel remains the inference reverse proxy:
   `/gomodel/v1/embeddings`, `/gomodel/v1/audio/transcriptions`, and related
   `/gomodel/v1/*` routes (also reachable as `/v1/*` via the Caddy rewrite).
 - **Anthropic-compatible route:** `/gomodel/v1/messages`.
-- **Provider selection:** the model ID prefix selects the upstream (`opencode_go/...`, `opencode_embed/...`, `local_embed/...`, `basalt/...`, or `vllm/...`); the unqualified `Qwen3.8-Flash-Next` uses the single-target redirect selected by `LOCAL_ENGINE`.
+- **Provider selection:** the model ID prefix selects the upstream (`opencode_go/...`, `opencode_embed/...`, `local_embed/...`, `basalt/...`, or `vllm/...`); the unqualified `qwen3.8-flash-next` uses the single-target redirect selected by `LOCAL_ENGINE`.
 - **Authentication:** `Authorization: Bearer <master-or-managed-key>` or `x-api-key: <master-or-managed-key>`.
 - **Persistence:** SQLite at `/app/data/gomodel.db` inside the `gomodel_data` named volume.
 - **Config file:** `config/gomodel/config.yaml` (mounted at `/app/config/config.yaml`) declares the local generation and embedding model lists, the single-target local redirect, and pins `logging.log_audio_bodies: false` plus `logging.log_embedding_bodies: false`; environment variables still take precedence over it.
@@ -1143,15 +1153,16 @@ The provider allowlists live in `config/gomodel/config.yaml`:
 - `local_embed` exposes the local Qwen3-Embedding-4B service through the same
   Go embedding endpoint. It is an OpenAI-compatible provider pointed at
   `qwen-embed` on the Compose network, with model ID
-  `local_embed/Qwen3-Embedding-4B`.
-- `vllm` lists the legacy qualified model and the shared `LOCAL_MODEL_ALIAS`,
-  both with their `chat` mode; it expands from `VLLM_MODEL` and
-  `LOCAL_MODEL_ALIAS`.
+  `local_embed/qwen3-embedding-4b`.
+- `vllm` lists the qualified model and the shared `LOCAL_MODEL_ALIAS`, both
+  with their `chat` mode; it expands from `VLLM_SERVED_MODEL` and
+  `LOCAL_MODEL_ALIAS`. `VLLM_MODEL` remains the canonical Hugging Face load
+  path.
 - `basalt` lists the default Basalt model and its `chat` mode; it expands from
   `BASALT_MODEL_ALIAS`, which itself defaults to `LOCAL_MODEL_ALIAS`.
 - The top-level `virtual_models` entry maps the exact unqualified
-  `Qwen3.8-Flash-Next` alias to a single `target` selected by `LOCAL_ENGINE`:
-  `basalt/Qwen3.8-Flash-Next` by default, `vllm/Qwen3.8-Flash-Next` after a
+  `qwen3.8-flash-next` alias to a single `target` selected by `LOCAL_ENGINE`:
+  `basalt/qwen3.8-flash-next` by default, `vllm/qwen3.8-flash-next` after a
   switch. It also carries the long agent timeouts.
 
 An environment `<PROVIDER>_MODELS` list replaces the YAML list and drops its
@@ -1173,7 +1184,7 @@ When a provider list is non-empty, allowlist mode makes it authoritative:
 A managed key's `allowed_models` list intersects with the catalog, so a key can
 see only a subset of the configured providers. The master key sees the full
 catalog, including `opencode_embed/qwen3-embedding-8b` and
-`local_embed/Qwen3-Embedding-4B`. To restrict an existing key, update its
+`local_embed/qwen3-embedding-4b`. To restrict an existing key, update its
 `allowed_models` with
 `PUT /gomodel/admin/auth-keys/<id>/allowed-models`.
 
@@ -1184,9 +1195,9 @@ The current setup pins these cloud models:
 `subq-savant-1.4-free`, `qwen4-max`, `qwen3.8-max`, and
 `qwen3-embedding-8b`.
 
-The local catalog adds `local_embed/Qwen3-Embedding-4B`,
-`vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`, `vllm/Qwen3.8-Flash-Next`,
-`basalt/Qwen3.8-Flash-Next`, and the exact `Qwen3.8-Flash-Next` virtual alias.
+The local catalog adds `local_embed/qwen3-embedding-4b`,
+`vllm/nvidia/qwen3.8-flash-next-fp4-local`, `vllm/qwen3.8-flash-next`,
+`basalt/qwen3.8-flash-next`, and the exact `qwen3.8-flash-next` virtual alias.
 The engine entries stay listed even while their engine is stopped, because the
 providers use allowlists. Requests for the shared alias go to the engine named
 by `LOCAL_ENGINE`; there is no failover. Local embedding usage is unpriced
@@ -1260,7 +1271,7 @@ OpenCode V2 uses a custom provider that points at GoModel's OpenAI-compatible en
          },
          "models": {
            "qwen3.8-flash-next": {
-             "modelID": "vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local",
+             "modelID": "vllm/nvidia/qwen3.8-flash-next-fp4-local",
              "name": "Qwen3.8 Flash Next (local)",
              "limit": { "context": 262144, "output": 32768 }
            },
@@ -1285,7 +1296,7 @@ OpenCode V2 uses a custom provider that points at GoModel's OpenAI-compatible en
      http://127.0.0.1/gomodel/v1/models | jq -r '.data[].id'
    ```
 
-   The OpenCode reference is `gomodel/<key>`; the `modelID` field is the ID sent to GoModel. For example, `gomodel/qwen3.8-flash-next` sends `vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local`.
+   The OpenCode reference is `gomodel/<key>`; the `modelID` field is the ID sent to GoModel. For example, `gomodel/qwen3.8-flash-next` sends `vllm/nvidia/qwen3.8-flash-next-fp4-local`.
 
 ## Optional: Claude Code
 
@@ -1294,7 +1305,7 @@ Claude Code can use GoModel's Anthropic-compatible endpoint. This is a client pr
 ```bash
 export ANTHROPIC_BASE_URL=http://spark.local/gomodel
 export ANTHROPIC_AUTH_TOKEN='<master-key-or-managed-key>'
-export ANTHROPIC_MODEL=vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local
+export ANTHROPIC_MODEL=vllm/nvidia/qwen3.8-flash-next-fp4-local
 claude
 ```
 
@@ -1318,7 +1329,7 @@ curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
 ### Chat with vLLM directly
 
 vLLM is the optional engine. Uncomment its Compose block and set
-`LOCAL_ENGINE=vllm` before using the qualified legacy ID; see
+`LOCAL_ENGINE=vllm` before using the qualified ID; see
 [Switching engines](#switching-engines).
 
 ```bash
@@ -1327,7 +1338,7 @@ curl -fsS http://127.0.0.1/gomodel/v1/chat/completions \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "vllm/nvidia/Qwen3.8-Flash-Next-FP4-Local",
+    "model": "vllm/nvidia/qwen3.8-flash-next-fp4-local",
     "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
     "max_tokens": 512
   }' | jq
@@ -1335,7 +1346,7 @@ curl -fsS http://127.0.0.1/gomodel/v1/chat/completions \
 
 ### Chat with the local engine (shared alias)
 
-Both engines serve `Qwen3.8-Flash-Next`, and GoModel redirects that name to the
+Both engines serve `qwen3.8-flash-next`, and GoModel redirects that name to the
 engine selected by `LOCAL_ENGINE`. With the default stack, Basalt answers.
 There is no automatic failover: if the selected engine is stopped, the request
 fails. No client-side engine selection is involved:
@@ -1346,7 +1357,7 @@ curl -fsS http://127.0.0.1/gomodel/v1/chat/completions \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Qwen3.8-Flash-Next",
+    "model": "qwen3.8-flash-next",
     "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
     "max_tokens": 512
   }' | jq
@@ -1380,7 +1391,7 @@ curl -fsS http://127.0.0.1/v1/embeddings \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "local_embed/Qwen3-Embedding-4B",
+    "model": "local_embed/qwen3-embedding-4b",
     "input": [
       "The quick brown fox jumps over the lazy dog.",
       "Pack my box with five dozen liquor jugs."
@@ -1414,7 +1425,7 @@ curl -fsS http://127.0.0.1/gomodel/v1/messages \
   -H "anthropic-version: 2023-06-01" \
   -H "content-type: application/json" \
   -d '{
-    "model": "Qwen3.8-Flash-Next",
+    "model": "qwen3.8-flash-next",
     "max_tokens": 64,
     "messages": [{"role": "user", "content": "Say hi"}]
   }' | jq
@@ -1591,7 +1602,7 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 | `503 model registry not ready: no models have been loaded yet` | GoModel is still starting, or no provider is reachable | Wait a few seconds and retry. Check `docker compose logs gomodel` for provider errors. |
 | `/gomodel/v1/models` has no `opencode_go/...` entries | `OPENCODE_API_KEY` is blank or invalid | Set a valid key in `.env`, then `docker compose up -d --force-recreate gomodel`. |
 | Upstream returns `403 Workspace access denied` | The key's workspace has no Go access, or the model is not enabled for it | Verify the Go subscription and enabled models in the OpenCode Console, and use a key from that workspace. |
-| `/gomodel/v1/models` has no `vllm/...` entries | `VLLM_BASE_URL` or `VLLM_MODEL` is blank, so GoModel skipped the provider | Check `.env`, then `docker compose up -d --force-recreate gomodel`. The allowlist keeps the entries listed even while vLLM is stopped. |
+| `/gomodel/v1/models` has no `vllm/...` entries | `VLLM_BASE_URL` is blank, so GoModel skipped the provider | Check `.env`, then `docker compose up -d --force-recreate gomodel`. The allowlist keeps the entries listed even while vLLM is stopped. |
 | Local chat fails but the model is listed | Neither engine is healthy, the active engine is still loading, or the model ID does not match | Wait for the active engine, then retry. Both engines serve `LOCAL_MODEL_ALIAS`; confirm it matches the IDs in `/v1/models`. |
 | `connection refused` to vLLM | vLLM is stopped, commented out, or did not bind port `8000` | Follow [Switching engines](#switching-engines) to enable the `vllm` block, then check `docker compose logs vllm` and `ss -ltnp \| grep ':8000'`. |
 | Port `8000` already in use | The old `vllm_node`/launch script or another service owns the port | Stop it (`docker stop vllm_node` or Ctrl-C the launcher), then switch to vLLM. Do not run both. |
@@ -1613,7 +1624,7 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 | A model returns `404 model_not_found` | The model is not in the provider allowlist | Add the exact ID to the `opencode_go`, `opencode_embed`, `local_embed`, `vllm`, or `basalt` block in `config/gomodel/config.yaml`, then recreate GoModel. |
 | Port `80` already in use | Another service is bound to the edge port | Change `CADDY_HTTP_PORT` in `.env`, then recreate `caddy`. |
 | `502 Bad Gateway` from Caddy | The target is still starting or unhealthy | Check `docker compose ps` and the target log. |
-| `502 Bad Gateway` on `/vllm/*` only | vLLM is optional and currently commented out, or it is not healthy | Use `/v1` with `Qwen3.8-Flash-Next`, or follow [Switching engines](#switching-engines) to enable vLLM. |
+| `502 Bad Gateway` on `/vllm/*` only | vLLM is optional and currently commented out, or it is not healthy | Use `/v1` with `qwen3.8-flash-next`, or follow [Switching engines](#switching-engines) to enable vLLM. |
 | Connection closed with no response | The client source is not in `CADDY_ALLOWED_NETWORKS` | Connect from the LAN/loopback, add the source CIDR to `CADDY_ALLOWED_NETWORKS`, or use a tunnel that presents a private/loopback source. Recreate `caddy`. |
 | `502 Bad Gateway` on `/docling/*` only | Docling Serve is starting or unhealthy; the first conversion also warms the models | Check `docker compose logs docling-serve` and `docker compose ps docling-serve`. Set `DOCLING_LOAD_MODELS_AT_BOOT=true` to move model loading to boot. |
 | Docling conversion fails with `no kernel image is available` or `torch.cuda.is_available()` is `False` | The CUDA build has no usable kernels for this GPU, or the driver is below `580` | Use the CPU image: `DOCLING_IMAGE=ghcr.io/docling-project/docling-serve-cpu:v1.41.0` and `DOCLING_DEVICE=cpu`, then recreate. |
@@ -1666,7 +1677,7 @@ be regenerated. `docker compose down -v` does not delete these host caches.
 - [spark-vllm-docker](https://github.com/eugr/spark-vllm-docker) — DGX Spark vLLM image and recipes
 - [vLLM](https://github.com/vllm-project/vllm) — OpenAI-compatible inference server
 - [Basalt](https://github.com/jesdga95/basalt) and [the Arm64/sm_121 DGX Spark fork](https://github.com/dingzhao100/basalt-arm-sm121-dgxspark) — default local inference engine
-- [Qwen3.8-Flash-Next Basalt pack](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) — `.basalt` model file
+- [Qwen3.8 Flash Next Basalt pack](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) — `.basalt` model file
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) — local embedding server
 - [Qwen3-Embedding-4B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF) — local embedding model weights
 - [Docling](https://github.com/docling-project/docling) and [Docling Serve](https://github.com/docling-project/docling-serve) — document conversion pipeline, models, and API server

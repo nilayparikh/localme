@@ -42,7 +42,7 @@ esac
 model_path="/models/${model_file}"
 [ -r "$model_path" ] || die "model file is not readable: ${model_path}"
 
-model_alias="${EMBED_MODEL_ALIAS:-Qwen3-Embedding-4B}"
+model_alias="${EMBED_MODEL_ALIAS:-qwen3-embedding-4b}"
 [ -n "$model_alias" ] || die "EMBED_MODEL_ALIAS must not be empty"
 
 api_key="${EMBED_API_KEY:-}"

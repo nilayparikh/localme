@@ -52,13 +52,17 @@ services:
       # LOCAL_ENGINE selects which provider that name redirects to; it must
       # match the engine block that is uncommented below. The model lists and
       # their metadata live in config/gomodel/config.yaml and expand from
-      # VLLM_MODEL, BASALT_MODEL_ALIAS, and LOCAL_MODEL_ALIAS. An env
-      # VLLM_MODELS would shadow that list and drop the metadata, so it is
-      # intentionally not passed.
-      LOCAL_MODEL_ALIAS: ${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}
+      # VLLM_MODEL, VLLM_SERVED_MODEL, BASALT_MODEL_ALIAS, EMBED_MODEL_ALIAS,
+      # and LOCAL_MODEL_ALIAS. An env VLLM_MODELS would shadow that list and
+      # drop the metadata, so it is intentionally not passed.
+      LOCAL_MODEL_ALIAS: ${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}
       LOCAL_ENGINE: ${LOCAL_ENGINE:-basalt}
       VLLM_BASE_URL: ${VLLM_BASE_URL:-}
       VLLM_API_KEY: ${VLLM_API_KEY:-}
+      # API-facing alias for the qualified vLLM model. VLLM_MODEL stays the
+      # canonical Hugging Face path used for download/load; vLLM serves this
+      # lowercase ID in addition to LOCAL_MODEL_ALIAS.
+      VLLM_SERVED_MODEL: ${VLLM_SERVED_MODEL:-nvidia/qwen3.8-flash-next-fp4-local}
 
       # Default Basalt engine. The provider is declared in config.yaml; these
       # values keep the endpoint and the internal credential env-driven. With a
@@ -67,7 +71,7 @@ services:
       # providers. A blank key makes GoModel skip the provider entirely.
       BASALT_BASE_URL: ${BASALT_BASE_URL:-http://basalt:8080/v1}
       BASALT_API_KEY: ${BASALT_API_KEY:-}
-      BASALT_MODEL_ALIAS: ${BASALT_MODEL_ALIAS:-Qwen3.8-Flash-Next}
+      BASALT_MODEL_ALIAS: ${BASALT_MODEL_ALIAS:-qwen3.8-flash-next}
 
       # Local embeddings. The provider is declared in config.yaml; the service
       # is reachable at qwen-embed:8080 on the Compose network, and the
@@ -75,7 +79,7 @@ services:
       # no Caddy route.
       EMBED_BASE_URL: ${EMBED_BASE_URL:-http://qwen-embed:8080/v1}
       EMBED_API_KEY: ${EMBED_API_KEY:?set EMBED_API_KEY in .env}
-      EMBED_MODEL_ALIAS: ${EMBED_MODEL_ALIAS:-Qwen3-Embedding-4B}
+      EMBED_MODEL_ALIAS: ${EMBED_MODEL_ALIAS:-qwen3-embedding-4b}
 
       # Persist dashboard keys and usage in the named volume.
       STORAGE_TYPE: sqlite
@@ -162,14 +166,14 @@ services:
 #     # owns signals, restart, logs, and health.
 #     #
 #     # vLLM reports the first --served-model-name in responses. List the shared
-#     # alias first so OpenAI clients always see Qwen3.8-Flash-Next; the legacy
+#     # alias first so OpenAI clients always see qwen3.8-flash-next; the
 #     # qualified ID remains accepted for direct clients.
 #     entrypoint: ["/bin/bash", "-c"]
 #     command:
 #       - |
 #         exec vllm serve "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}" \
-#           --served-model-name "${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}" \
-#             "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}" \
+#           --served-model-name "${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}" \
+#             "${VLLM_SERVED_MODEL:-nvidia/qwen3.8-flash-next-fp4-local}" \
 #           --host 0.0.0.0 \
 #           --port 8000 \
 #           --tensor-parallel-size 1 \
@@ -227,7 +231,7 @@ services:
   # See the README.
   #
   # Basalt publishes no host port. GoModel reaches it at basalt:8080 on the
-  # Compose network, and clients use GoModel's exact Qwen3.8-Flash-Next alias.
+  # Compose network, and clients use GoModel's exact qwen3.8-flash-next alias.
   basalt:
     image: ${BASALT_IMAGE:-localme/basalt:3bb4f956}
     container_name: localme-basalt
@@ -245,7 +249,7 @@ services:
       BASALT_MODEL_FILE: ${BASALT_MODEL_FILE:-Qwen3.8-FN-NVFP4-DQ6_K.basalt}
       # One name for both engines: derive Basalt's alias from LOCAL_MODEL_ALIAS
       # unless BASALT_MODEL_ALIAS is deliberately overridden.
-      BASALT_MODEL_ALIAS: ${BASALT_MODEL_ALIAS:-${LOCAL_MODEL_ALIAS:-Qwen3.8-Flash-Next}}
+      BASALT_MODEL_ALIAS: ${BASALT_MODEL_ALIAS:-${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}}
       BASALT_MAX_CONTEXT: ${BASALT_MAX_CONTEXT:-262144}
       # Default and minimum 2. The entrypoint rejects anything below 2.
       BASALT_PARALLEL: ${BASALT_PARALLEL:-2}
@@ -319,7 +323,7 @@ services:
         LLAMA_BUILD_JOBS: ${EMBED_BUILD_JOBS:-4}
     environment:
       EMBED_MODEL_FILE: ${EMBED_MODEL_FILE:-Qwen3-Embedding-4B-Q5_K_M.gguf}
-      EMBED_MODEL_ALIAS: ${EMBED_MODEL_ALIAS:-Qwen3-Embedding-4B}
+      EMBED_MODEL_ALIAS: ${EMBED_MODEL_ALIAS:-qwen3-embedding-4b}
       # Internal credential required by the entrypoint and used by GoModel.
       EMBED_API_KEY: ${EMBED_API_KEY:?set EMBED_API_KEY in .env}
       # 8k is enough for document chunks and keeps the KV cache small. The

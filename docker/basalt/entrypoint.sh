@@ -12,7 +12,7 @@
 #   * No lossy speculative flags. The pack's MTP drafter is lossless and the
 #     engine's default 1-8 token verification stays on.
 #   * No k8v4 / nvfp4 KV. int8 is the default and q4_0 is the only fallback for
-#     this pinned fork and Qwen3.8-Flash-Next.
+#     this pinned fork and qwen3.8-flash-next.
 
 set -euo pipefail
 
@@ -30,7 +30,7 @@ esac
 model_path="/models/${model_file}"
 [ -r "$model_path" ] || die "model is not readable: ${model_path} (mount the .basalt pack read-only at /models)"
 
-alias_name="${BASALT_MODEL_ALIAS:-Qwen3.8-Flash-Next}"
+alias_name="${BASALT_MODEL_ALIAS:-qwen3.8-flash-next}"
 [ -n "$alias_name" ] || die "BASALT_MODEL_ALIAS must not be empty"
 
 max_context="${BASALT_MAX_CONTEXT:-262144}"
