@@ -107,8 +107,8 @@ The `qwen-embed` service follows the same pattern as Basalt: it joins the
 Compose default network, publishes no host port, and has no Caddy route. GoModel
 reaches it inside the network at `qwen-embed:8080`, so `/v1/embeddings` through
 GoModel is the only client path. llama.cpp memory-maps the read-only GGUF, uses
-no `--gpu-memory-utilization`-style reservation, and loads one slot at 8192
-context.
+no `--gpu-memory-utilization`-style reservation, and loads one slot at 32768
+context, the model's published 32K maximum.
 
 Docling Serve is attached to the Compose default network so `http` and
 `https` document sources and model downloads work. It publishes no host port;
@@ -294,16 +294,16 @@ service.
 | `EMBED_MODEL_ALIAS` | No | Served model ID, both at llama.cpp and through GoModel (`local_embed/<id>`). Defaults to `qwen3-embedding-4b`. |
 | `EMBED_API_KEY` | Yes | Internal credential shared by GoModel and qwen-embed. Generate one with `openssl rand -hex 32`; the service has no host port. |
 | `EMBED_BASE_URL` | No | GoModel-to-embedding endpoint. Defaults to `http://qwen-embed:8080/v1`; keep the `/v1` suffix. |
-| `EMBED_CONTEXT` / `EMBED_UBATCH` | No | Server context and physical batch, both default `8192`. The provider's `context_window` in `config/gomodel/config.yaml` must match `EMBED_CONTEXT`. |
+| `EMBED_CONTEXT` / `EMBED_UBATCH` | No | Server context defaults to `32768`, the model's published 32K maximum; physical batch defaults to `8192`. The provider's `context_window` in `config/gomodel/config.yaml` must match `EMBED_CONTEXT`. |
 | `EMBED_PARALLEL` | No | Request slots. Fixed at `1` by the entrypoint to keep KV/compute memory minimal. |
 | `EMBED_GPU_LAYERS` | No | Layers to offload, default `99` (all). Set `0` only for the CPU-only fallback. |
 | `EMBED_POOLING` | No | Pooling mode, default `last`, which Qwen3-Embedding requires. |
 
-The Q5_K_M file is about 2.69 GiB. With mmap loading, one 8k slot, and the CUDA
-compute buffers, expect roughly **4.5–5 GiB resident**. That leaves ample
-headroom beside Basalt's current ~22 GiB free VRAM. llama.cpp does not reserve
-a fixed GPU percentage and does not `mlock` the file. The trade-off is that the
-model is resident after startup; it is not lazily loaded or unloaded on idle.
+The Q5_K_M file is about 2.69 GiB. With mmap loading, one 32k slot, and the
+CUDA compute buffers, expect roughly **7.5–8 GiB resident**. That still leaves
+headroom beside Basalt. llama.cpp does not reserve a fixed GPU percentage and
+does not `mlock` the file. The trade-off is that the model is resident after
+startup; it is not lazily loaded or unloaded on idle.
 
 On a cold boot, start Basalt first and wait for its health before starting the
 rest. Basalt sizes its expert cache from `MemAvailable`; letting it make that
@@ -891,17 +891,52 @@ unlike a PyTorch/TEI server it does not need BF16 weights or a Python runtime.
 
 The official GGUF sizes are:
 
-| Quant | File size | Approx. resident with 8k context | Use |
+| Quant | File size | Approx. resident with 32k context | Use |
 |---|---:|---:|---|
-| Q4_K_M | 2.33 GiB | ~4.0–4.5 GiB | Absolute-minimum fallback |
-| **Q5_K_M** | **2.69 GiB** | **~4.5–5.0 GiB** | **Default: best size/quality balance** |
-| Q6_K | 3.08 GiB | ~4.8–5.3 GiB | Small quality step |
-| Q8_0 | 3.99 GiB | ~5.7–6.2 GiB | Best quality if memory is not tight |
+| Q4_K_M | 2.33 GiB | ~7.2–7.7 GiB | Absolute-minimum fallback |
+| **Q5_K_M** | **2.69 GiB** | **~7.5–8.0 GiB** | **Default: best size/quality balance** |
+| Q6_K | 3.08 GiB | ~7.9–8.4 GiB | Small quality step |
+| Q8_0 | 3.99 GiB | ~8.8–9.3 GiB | Best quality if memory is not tight |
 
 The served model is `qwen3-embedding-4b` with 2560 output dimensions. The
-server context is 8192 by default even though the base model supports 32k; 8k
-keeps KV/compute memory small, and raising `EMBED_CONTEXT` also requires
-raising the provider's `context_window` in `config/gomodel/config.yaml`.
+server context defaults to 32768, the model's published 32K maximum. The
+physical batch remains 8192; raising `EMBED_UBATCH` increases compute memory
+without increasing the usable sequence length. Changing `EMBED_CONTEXT` also
+requires updating the provider's `context_window` in
+`config/gomodel/config.yaml`.
+
+### Query and passage formatting
+
+Qwen3-Embedding is instruction-aware, but the prefix is applied by the client.
+Neither llama.cpp nor GoModel adds one automatically.
+
+- **Queries:** prepend a task instruction in the model's documented format:
+
+  ```text
+  Instruct: Given a web search query, retrieve relevant passages that answer the query
+  Query: What is the capital of China?
+  ```
+
+- **Passages/documents:** send the text as-is. Do not add `Instruct:` or
+  `Query:` to documents.
+- **Symmetric tasks** such as clustering or classification: use no instruction,
+  or a task-specific one. Do not use the retrieval query prefix.
+
+For example, one batch can contain a formatted query and an unformatted
+passage:
+
+```bash
+curl -fsS http://127.0.0.1/v1/embeddings \
+  -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "local_embed/qwen3-embedding-4b",
+    "input": [
+      "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: What is the capital of China?",
+      "The capital of China is Beijing."
+    ]
+  }'
+```
 
 ### Download and build
 
@@ -928,7 +963,7 @@ llama-server -m /models/$EMBED_MODEL_FILE \
   --host 0.0.0.0 --port 8080 \
   --alias qwen3-embedding-4b \
   --embedding --pooling last \
-  -c 8192 -ub 8192 -np 1 -ngl 99 \
+  -c 32768 -ub 8192 -np 1 -ngl 99 \
   --load-mode mmap --no-warmup --no-webui \
   --api-key $EMBED_API_KEY
 ```

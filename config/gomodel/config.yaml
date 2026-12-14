@@ -301,10 +301,12 @@ providers:
   # point, at the standard /v1/embeddings path. The model ID keeps the provider
   # prefix: local_embed/qwen3-embedding-4b.
   #
-  # The 8192 context here must match EMBED_CONTEXT in docker-compose.yml.
-  # llama.cpp returns the model's full 2560 dimensions; the OpenAI `dimensions`
-  # parameter is not implemented server-side. Clients that need a smaller MRL
-  # dimension must truncate and renormalize the returned vector.
+  # The 32768 context here must match EMBED_CONTEXT in docker-compose.yml. That
+  # is the model's published 32K maximum; llama.cpp handles it while the
+  # physical batch remains smaller. llama.cpp returns the model's full 2560
+  # dimensions; the OpenAI `dimensions` parameter is not implemented
+  # server-side. Clients that need a smaller MRL dimension must truncate and
+  # renormalize the returned vector.
   local_embed:
     type: openai
     base_url: "${EMBED_BASE_URL:-http://qwen-embed:8080/v1}"
@@ -316,7 +318,7 @@ providers:
           display_name: "Qwen3 Embedding 4B (local)"
           family: qwen3
           modes: [embedding]
-          context_window: 8192
+          context_window: 32768
     resilience:
       # Embedding calls are cheap to retry at the client, and a stopped local
       # service should fail immediately rather than hide the outage.

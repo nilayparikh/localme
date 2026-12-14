@@ -320,9 +320,10 @@ services:
       EMBED_MODEL_ALIAS: ${EMBED_MODEL_ALIAS:-qwen3-embedding-4b}
       # Internal credential required by the entrypoint and used by GoModel.
       EMBED_API_KEY: ${EMBED_API_KEY:?set EMBED_API_KEY in .env}
-      # 8k is enough for document chunks and keeps the KV cache small. The
-      # model itself supports 32k; raise this deliberately, not by default.
-      EMBED_CONTEXT: ${EMBED_CONTEXT:-8192}
+      # Use the model's published 32K maximum. Keep the physical batch at 8192
+      # so the compute buffers stay bounded; llama.cpp still handles the full
+      # context in chunks.
+      EMBED_CONTEXT: ${EMBED_CONTEXT:-32768}
       EMBED_UBATCH: ${EMBED_UBATCH:-8192}
       EMBED_PARALLEL: ${EMBED_PARALLEL:-1}
       EMBED_GPU_LAYERS: ${EMBED_GPU_LAYERS:-99}

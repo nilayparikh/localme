@@ -48,7 +48,8 @@ model_alias="${EMBED_MODEL_ALIAS:-qwen3-embedding-4b}"
 api_key="${EMBED_API_KEY:-}"
 [ -n "$api_key" ] || die "EMBED_API_KEY must be set; it is the internal credential GoModel uses"
 
-context="${EMBED_CONTEXT:-8192}"
+# Qwen3-Embedding-4B's published maximum context is 32K.
+context="${EMBED_CONTEXT:-32768}"
 ubatch="${EMBED_UBATCH:-8192}"
 parallel="${EMBED_PARALLEL:-1}"
 gpu_layers="${EMBED_GPU_LAYERS:-99}"
