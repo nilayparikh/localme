@@ -61,7 +61,7 @@ Caddy routes by path on port `80`:
 | `/v1` and `/v1/*` | GoModel (rewritten to `/gomodel/*`; standard OpenAI client surface, including `/v1/embeddings`) |
 | `/gomodel` and `/gomodel/*` | GoModel API, health, dashboard, and assets |
 | `/basalt/*` | Basalt dashboard, assets, health, and key-protected data endpoints (prefix stripped; inference paths excluded) |
-| `/vllm` and `/vllm/*` | vLLM (prefix stripped) |
+| `/vllm` and `/vllm/*` | vLLM direct (prefix stripped; operations only, not the client path) |
 | `/docling/*` | Docling Serve API, docs, and UI (prefix stripped) |
 | `/caddy/healthz` | Caddy |
 
@@ -79,17 +79,24 @@ GoModel selects the upstream from the model ID prefix:
 - `opencode_go/<model-id>` → OpenCode Go chat
 - `opencode_embed/<model-id>` → OpenCode Go embeddings
 - `local_embed/qwen3-embedding-4b` → local llama.cpp embeddings (internal-only service)
-- `vllm/nvidia/qwen3.8-flash-next-fp4-local` → optional local vLLM (qualified ID)
 - `basalt/qwen3.8-flash-next` → default local Basalt engine
+- `vllm/qwen3.8-flash-next` → optional local vLLM engine
 - `qwen3.8-flash-next` → plain redirect to `LOCAL_ENGINE`: `basalt/qwen3.8-flash-next` by default, `vllm/qwen3.8-flash-next` after switching
 
-GoModel also accepts the unqualified upstream ID, but the qualified form is what `/gomodel/v1/models` returns and is what this README uses. The deliberate exception is the exact `qwen3.8-flash-next` alias: a single-target GoModel virtual model redirects it to the provider named by `LOCAL_ENGINE`, so clients do not have to know which local engine is active. Both engines serve that same unqualified name, which keeps the response `model` field consistent. There is no automatic failover: if the active engine is stopped, the request fails instead of silently using the other one.
+GoModel returns provider-qualified IDs for both engines (`basalt/...` and
+`vllm/...`) plus the exact `qwen3.8-flash-next` virtual alias. The virtual alias
+is the client-facing name: GoModel redirects it to the provider named by
+`LOCAL_ENGINE`, so clients do not have to know which local engine is active.
+Both engines serve that same unqualified name, which keeps the response `model`
+field consistent. There is no automatic failover: if the active engine is
+stopped, the request fails instead of silently using the other one.
 
 The bundled vLLM uses host networking and listens on port `8000`. GoModel
-reaches it at `http://host.docker.internal:8000/v1`; Caddy reaches it at
-`host.docker.internal:8000` for `/vllm/*`. Direct vLLM on `8000` is still
-exposed on the LAN until the optional isolation phase; use `/vllm/*` for
-proxied access.
+reaches it at `http://host.docker.internal:8000/v1`, so client inference stays
+on `/v1` with `/gomodel` keys, allowlists, and usage tracking. Caddy also
+exposes `/vllm/*` as an operations escape hatch, but that path bypasses GoModel
+and should not be used by clients. Direct vLLM on `8000` is still exposed on
+the LAN until the optional isolation phase.
 
 Basalt publishes no host port. It joins the Compose default network and is
 reachable only at `basalt:8080` inside it; Caddy exposes just the dashboard
@@ -144,8 +151,9 @@ Path rules:
   are all under `/gomodel/*`. Caddy additionally rewrites the standard surface
   `/v1/*` onto `/gomodel/v1/*`; the admin dashboard and health stay exclusive
   to `/gomodel/*`.
-- `/vllm/*` bypasses GoModel's keys and model allowlists. Set
-  `VLLM_API_KEY` if the vLLM endpoint must be authenticated.
+- `/vllm/*` is an operations-only direct path; it bypasses GoModel's keys and
+  model allowlists. Client inference must use `/v1` with the shared alias. Set
+  `VLLM_API_KEY` if the direct endpoint must be authenticated.
 - Basalt has no host port. Caddy exposes only its dashboard, assets, health,
   and key-protected read-only data endpoints under `/basalt/*`; Basalt's
   model API is not proxied, so inference stays on `/v1` through GoModel with
@@ -218,15 +226,14 @@ repository or file names keep their original casing.
 
 The `vllm` service is commented out in `docker-compose.yml` by default. Plain
 `docker compose up -d` starts Basalt, not vLLM. The bundled image is started
-with `--served-model-name` for both `VLLM_SERVED_MODEL` and
-`LOCAL_MODEL_ALIAS`, so direct clients can use the qualified ID while GoModel
-redirects the shared name to whichever engine `LOCAL_ENGINE` selects.
+with `--served-model-name` set to `LOCAL_MODEL_ALIAS` only, so there is no
+vLLM-specific ID to pin. Clients use the shared name through GoModel, which
+redirects it to whichever engine `LOCAL_ENGINE` selects.
 
 | Variable | Required | What to put there |
 |---|---|---|
 | `VLLM_BASE_URL` | Yes, for local | The vLLM OpenAI-compatible endpoint, including `/v1`. The bundled vLLM uses host networking, so use `http://host.docker.internal:8000/v1` on this Spark. For an external vLLM, use `http://<vllm-host-or-ip>:8000/v1`. |
-| `VLLM_MODEL` | Yes, for local | Canonical Hugging Face repo path used to download and load the model, currently `nvidia/Qwen3.8-Flash-Next-FP4-Local`. Keep the upstream casing; this is not the API-facing model ID. |
-| `VLLM_SERVED_MODEL` | No | Lowercase API-facing qualified ID served by vLLM and listed in GoModel. Defaults to `nvidia/qwen3.8-flash-next-fp4-local`. |
+| `VLLM_MODEL` | Yes, for local | Canonical Hugging Face repo path used to download and load the model, currently `nvidia/Qwen3.8-Flash-Next-FP4-Local`. Keep the upstream casing; this is not the API-facing model ID. vLLM serves `LOCAL_MODEL_ALIAS` only. |
 | `VLLM_MODELS_MODE` | No | No longer read. The local list and its `chat` mode live in `config/gomodel/config.yaml`; an env `VLLM_MODELS` would shadow them and drop the metadata. |
 | `VLLM_IMAGE` | No | Image for the bundled vLLM service and the one-shot downloader. Defaults to `eugr/spark-vllm-b12x:latest`; pin the digest for reproducibility. |
 | `VLLM_HF_CACHE` | No | Host path for the shared Hugging Face cache. Defaults to `$HOME/.cache/huggingface`. If set, use an absolute path. |
@@ -359,7 +366,7 @@ environment variables still win).
   docker compose up -d --force-recreate gomodel caddy
   ```
 
-- **vLLM service settings:** changes to `VLLM_IMAGE`, `VLLM_MODEL`, `VLLM_SERVED_MODEL`, `VLLM_HF_CACHE`, or `VLLM_API_KEY` require the `vllm` block to be uncommented. Then `docker compose up -d --force-recreate vllm gomodel`. This reloads the model and refreshes the served aliases.
+- **vLLM service settings:** changes to `VLLM_IMAGE`, `VLLM_MODEL`, `VLLM_HF_CACHE`, or `VLLM_API_KEY` require the `vllm` block to be uncommented. Then `docker compose up -d --force-recreate vllm gomodel`. This reloads the model and refreshes the served name.
 - **Managed client keys and usage:** the GoModel dashboard at
   `/gomodel/admin/dashboard`. These are stored in the `gomodel_data` volume,
   not in `.env`.
@@ -463,10 +470,9 @@ OPENCODE_API_KEY='sk-example#value'
 
     Expected: one `opencode_go/*` ID per model in the `opencode_go` block,
     `opencode_embed/qwen3-embedding-8b`, `local_embed/qwen3-embedding-4b`,
-    `basalt/qwen3.8-flash-next`, both vLLM entries
-    (`nvidia/qwen3.8-flash-next-fp4-local` and `qwen3.8-flash-next`), and the
-    virtual alias `qwen3.8-flash-next`. The vLLM entries stay listed while
-    vLLM is stopped. See
+    `basalt/qwen3.8-flash-next`, `vllm/qwen3.8-flash-next`, and the virtual
+    alias `qwen3.8-flash-next`. The vLLM entry stays listed while vLLM is
+    stopped. See
     [Model selection](#model-selection-and-allowlists) to change the list.
 
 8. Send a chat request with the shared name:
@@ -558,14 +564,13 @@ curl -fsS http://127.0.0.1/vllm/v1/models | jq -r '.data[].id'
 Expected:
 
 ```text
-nvidia/qwen3.8-flash-next-fp4-local
 qwen3.8-flash-next
 ```
 
-The service is started with `--served-model-name` for both IDs, so the
-qualified name keeps working while GoModel redirects the shared unqualified
-name to whichever engine `LOCAL_ENGINE` selects. The model is loaded once;
-GoModel reaches it at `http://host.docker.internal:8000/v1`.
+The service is started with only the shared name, so clients cannot pin a
+vLLM-specific ID. GoModel redirects that name to whichever engine
+`LOCAL_ENGINE` selects. The model is loaded once; GoModel reaches vLLM at
+`http://host.docker.internal:8000/v1`.
 
 GoModel's vLLM allowlist lives in `config/gomodel/config.yaml`, so the model
 stays in the catalog while the engine is stopped. The switch recreates GoModel
@@ -580,11 +585,9 @@ The bundled image is the default for the optional service. To use a vLLM running
 2. Set `VLLM_BASE_URL` to the external endpoint, for example
    `http://<vllm-host-or-ip>:8000/v1`, and `CADDY_VLLM_UPSTREAM` to
    `<vllm-host-or-ip>:8000`.
-3. Make the external server serve both IDs: the shared `LOCAL_MODEL_ALIAS`
-   (`qwen3.8-flash-next` by default) and the qualified ID in
-   `VLLM_SERVED_MODEL` (`nvidia/qwen3.8-flash-next-fp4-local` by default). Add
-   both to `--served-model-name`, or set `VLLM_SERVED_MODEL` to the qualified
-   ID the external server actually serves.
+3. Make the external server serve the shared `LOCAL_MODEL_ALIAS`
+   (`qwen3.8-flash-next` by default). Pass that name to
+   `--served-model-name`; clients still use it through GoModel.
 4. Make sure the external vLLM listens on `0.0.0.0` (not only `127.0.0.1`) and
    that its firewall allows the connection from the Spark.
 5. Set `VLLM_API_KEY` to the same value as the external server if it uses
@@ -747,12 +750,13 @@ docker exec localme-basalt python3 -c \
 set -a; . ./.env; set +a
 curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   http://127.0.0.1/gomodel/v1/models | jq -r '.data[].id' \
-  | grep -E '^(basalt/|qwen3\.8-flash-next$)'
+  | grep -E '^(basalt/|vllm/|qwen3\.8-flash-next$)'
 ```
 
 Expected: health is `healthy`; the JSON says `"status": "ok"` and
-`"loaded": true`; the model list contains `basalt/qwen3.8-flash-next`, both
-vLLM entries, and the unqualified `qwen3.8-flash-next` virtual model.
+`"loaded": true`; the model list contains `basalt/qwen3.8-flash-next`,
+`vllm/qwen3.8-flash-next`, and the unqualified `qwen3.8-flash-next` virtual
+model.
 
 Chat and tool calls go through the normal GoModel surface:
 
@@ -1154,10 +1158,9 @@ The provider allowlists live in `config/gomodel/config.yaml`:
   Go embedding endpoint. It is an OpenAI-compatible provider pointed at
   `qwen-embed` on the Compose network, with model ID
   `local_embed/qwen3-embedding-4b`.
-- `vllm` lists the qualified model and the shared `LOCAL_MODEL_ALIAS`, both
-  with their `chat` mode; it expands from `VLLM_SERVED_MODEL` and
-  `LOCAL_MODEL_ALIAS`. `VLLM_MODEL` remains the canonical Hugging Face load
-  path.
+- `vllm` lists the shared `LOCAL_MODEL_ALIAS` with its `chat` mode; it expands
+  from `LOCAL_MODEL_ALIAS`. `VLLM_MODEL` remains the canonical Hugging Face
+  load path. There is no vLLM-specific catalog entry to pin.
 - `basalt` lists the default Basalt model and its `chat` mode; it expands from
   `BASALT_MODEL_ALIAS`, which itself defaults to `LOCAL_MODEL_ALIAS`.
 - The top-level `virtual_models` entry maps the exact unqualified
@@ -1196,8 +1199,8 @@ The current setup pins these cloud models:
 `qwen3-embedding-8b`.
 
 The local catalog adds `local_embed/qwen3-embedding-4b`,
-`vllm/nvidia/qwen3.8-flash-next-fp4-local`, `vllm/qwen3.8-flash-next`,
-`basalt/qwen3.8-flash-next`, and the exact `qwen3.8-flash-next` virtual alias.
+`vllm/qwen3.8-flash-next`, `basalt/qwen3.8-flash-next`, and the exact
+`qwen3.8-flash-next` virtual alias.
 The engine entries stay listed even while their engine is stopped, because the
 providers use allowlists. Requests for the shared alias go to the engine named
 by `LOCAL_ENGINE`; there is no failover. Local embedding usage is unpriced
@@ -1271,7 +1274,7 @@ OpenCode V2 uses a custom provider that points at GoModel's OpenAI-compatible en
          },
          "models": {
            "qwen3.8-flash-next": {
-             "modelID": "vllm/nvidia/qwen3.8-flash-next-fp4-local",
+             "modelID": "qwen3.8-flash-next",
              "name": "Qwen3.8 Flash Next (local)",
              "limit": { "context": 262144, "output": 32768 }
            },
@@ -1296,7 +1299,7 @@ OpenCode V2 uses a custom provider that points at GoModel's OpenAI-compatible en
      http://127.0.0.1/gomodel/v1/models | jq -r '.data[].id'
    ```
 
-   The OpenCode reference is `gomodel/<key>`; the `modelID` field is the ID sent to GoModel. For example, `gomodel/qwen3.8-flash-next` sends `vllm/nvidia/qwen3.8-flash-next-fp4-local`.
+   The OpenCode reference is `gomodel/<key>`; the `modelID` field is the ID sent to GoModel. For example, `gomodel/qwen3.8-flash-next` sends the shared `qwen3.8-flash-next` alias, which GoModel routes to the engine selected by `LOCAL_ENGINE`.
 
 ## Optional: Claude Code
 
@@ -1305,7 +1308,7 @@ Claude Code can use GoModel's Anthropic-compatible endpoint. This is a client pr
 ```bash
 export ANTHROPIC_BASE_URL=http://spark.local/gomodel
 export ANTHROPIC_AUTH_TOKEN='<master-key-or-managed-key>'
-export ANTHROPIC_MODEL=vllm/nvidia/qwen3.8-flash-next-fp4-local
+export ANTHROPIC_MODEL=qwen3.8-flash-next
 claude
 ```
 
@@ -1324,24 +1327,6 @@ All examples use the master key. A managed key from the dashboard works the same
 set -a; . ./.env; set +a
 curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   http://127.0.0.1/gomodel/v1/models | jq
-```
-
-### Chat with vLLM directly
-
-vLLM is the optional engine. Uncomment its Compose block and set
-`LOCAL_ENGINE=vllm` before using the qualified ID; see
-[Switching engines](#switching-engines).
-
-```bash
-set -a; . ./.env; set +a
-curl -fsS http://127.0.0.1/gomodel/v1/chat/completions \
-  -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "vllm/nvidia/qwen3.8-flash-next-fp4-local",
-    "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
-    "max_tokens": 512
-  }' | jq
 ```
 
 ### Chat with the local engine (shared alias)

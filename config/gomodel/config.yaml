@@ -47,15 +47,8 @@ providers:
     base_url: "${VLLM_BASE_URL}"
     api_key: "${VLLM_API_KEY:-}"
     models:
-      # Qualified ID kept for direct clients and older scripts. VLLM_MODEL is
-      # the canonical Hugging Face path used to load the model; this served
-      # alias is the lowercase API-facing name.
-      - id: "${VLLM_SERVED_MODEL:-nvidia/qwen3.8-flash-next-fp4-local}"
-        metadata:
-          display_name: "Qwen3.8 Flash Next (vLLM, qualified ID)"
-          modes: [chat]
-      # Same unqualified name Basalt serves, so the shared redirect and the
-      # engine's own /v1/models agree on one model name.
+      # The same unqualified name Basalt serves. Clients use the shared
+      # redirect through GoModel; there is no vLLM-specific ID to pin.
       - id: "${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}"
         metadata:
           display_name: "Qwen3.8 Flash Next (vLLM)"

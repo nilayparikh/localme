@@ -52,17 +52,13 @@ services:
       # LOCAL_ENGINE selects which provider that name redirects to; it must
       # match the engine block that is uncommented below. The model lists and
       # their metadata live in config/gomodel/config.yaml and expand from
-      # VLLM_MODEL, VLLM_SERVED_MODEL, BASALT_MODEL_ALIAS, EMBED_MODEL_ALIAS,
-      # and LOCAL_MODEL_ALIAS. An env VLLM_MODELS would shadow that list and
-      # drop the metadata, so it is intentionally not passed.
+      # LOCAL_MODEL_ALIAS, BASALT_MODEL_ALIAS, and EMBED_MODEL_ALIAS. An env
+      # VLLM_MODELS would shadow the vLLM list and drop the metadata, so it is
+      # intentionally not passed.
       LOCAL_MODEL_ALIAS: ${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}
       LOCAL_ENGINE: ${LOCAL_ENGINE:-basalt}
       VLLM_BASE_URL: ${VLLM_BASE_URL:-}
       VLLM_API_KEY: ${VLLM_API_KEY:-}
-      # API-facing alias for the qualified vLLM model. VLLM_MODEL stays the
-      # canonical Hugging Face path used for download/load; vLLM serves this
-      # lowercase ID in addition to LOCAL_MODEL_ALIAS.
-      VLLM_SERVED_MODEL: ${VLLM_SERVED_MODEL:-nvidia/qwen3.8-flash-next-fp4-local}
 
       # Default Basalt engine. The provider is declared in config.yaml; these
       # values keep the endpoint and the internal credential env-driven. With a
@@ -165,15 +161,13 @@ services:
 #     # launch-cluster.sh's --entrypoint=. vllm serve is PID 1 so Compose
 #     # owns signals, restart, logs, and health.
 #     #
-#     # vLLM reports the first --served-model-name in responses. List the shared
-#     # alias first so OpenAI clients always see qwen3.8-flash-next; the
-#     # qualified ID remains accepted for direct clients.
+#     # Serve only the shared name. Clients use it through GoModel, so there is
+#     # no vLLM-specific model ID to pin or bypass the gateway with.
 #     entrypoint: ["/bin/bash", "-c"]
 #     command:
 #       - |
 #         exec vllm serve "${VLLM_MODEL:-nvidia/Qwen3.8-Flash-Next-FP4-Local}" \
 #           --served-model-name "${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}" \
-#             "${VLLM_SERVED_MODEL:-nvidia/qwen3.8-flash-next-fp4-local}" \
 #           --host 0.0.0.0 \
 #           --port 8000 \
 #           --tensor-parallel-size 1 \
