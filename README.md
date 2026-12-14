@@ -938,6 +938,32 @@ curl -fsS http://127.0.0.1/v1/embeddings \
   }'
 ```
 
+### AnythingLLM
+
+In AnythingLLM's **Generic OpenAI** embedding provider:
+
+| Field | Qwen3-Embedding-4B |
+|---|---|
+| Passage prefix | Leave blank. Passages are embedded as-is. |
+| Query prefix | Leave blank in the UI. The field is single-line, but Qwen's instruction format needs a newline before `Query:`. |
+
+The `passage: ` and `query: ` examples in AnythingLLM's tooltips are for
+other model families; do not use them here. Leaving both blank is valid and
+still works, with the small retrieval-quality change Qwen documents when the
+query instruction is omitted.
+
+If your deployment sets
+`GENERIC_OPEN_AI_EMBEDDING_QUERY_PREFIX` through the container environment, the
+exact value is:
+
+```text
+Instruct: Given a web search query, retrieve relevant passages that answer the query
+Query:
+```
+
+AnythingLLM prepends the value exactly, including the final colon. Do not set a
+passage prefix.
+
 ### Download and build
 
 ```bash
