@@ -8,7 +8,8 @@
 #   /docling          Docling Serve API, docs, and playground UI
 #   /caddy            Caddy edge health
 #
-# Port 80 only. TLS on 443 is reserved for a later phase.
+# HTTP only. Port 443 is intentionally not published or served; do not add a
+# TLS listener here.
 {
 	auto_https off
 

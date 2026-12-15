@@ -89,11 +89,12 @@ These are the current design constraints. Treat them as load-bearing.
     `dimensions` truncation. Clients needing a smaller MRL dimension must
     truncate and renormalize locally.
 
-13. **No LAN TLS yet.**
-    Caddy listens on port `80`; port `443` is reserved for a later phase.
-    Treat the LAN as trusted LAN or VPN only. When the Cloudflare Tunnel is
-    enabled, public TLS terminates at Cloudflare and the tunnel-to-Caddy hop is
-    plain HTTP inside the private Docker network.
+13. **HTTP only; port `443` stays closed.**
+    Caddy listens on port `80` only. Port `443` is never published or served,
+    and must not be added without a deliberate change to this boundary. Treat
+    the LAN as trusted LAN or VPN only. Remote HTTPS terminates at Cloudflare
+    and the tunnel-to-Caddy hop is plain HTTP inside the private Docker
+    network.
 
 14. **`.env` and `.env.cloudflare` are never printed, committed, or copied into
     documentation.**
@@ -209,7 +210,7 @@ Network exposure:
 - NVIDIA GPU and driver with a working `nvidia-smi`, plus Docker GPU support.
 - Docker Engine 20.10+ with Compose v2; the file uses `host-gateway` and GPU
   device reservations.
-- Port `80` free. Port `443` is reserved for a later TLS phase.
+- Port `80` free. Port `443` is intentionally unpublished and must stay closed.
 - Loopback port `8080` for the GoModel fallback, and vLLM port `8000` until
   the isolation phase.
 - About 18 GB for the vLLM image, 100 GB for the model cache, a few GB for
@@ -1031,9 +1032,10 @@ Provider model metadata:
 ## 9. Caddy edge
 
 Caddy is the only LAN-facing HTTP entry point and the only origin reachable
-from the Cloudflare Tunnel connector. Port `80` only; port `443` is reserved
-for a later TLS phase. Public tunnel traffic uses HTTPS to Cloudflare and plain
-HTTP from `cloudflared` to `http://caddy:80` inside the Docker network.
+from the Cloudflare Tunnel connector. HTTP only: port `80` is the sole
+published listener, and port `443` is intentionally unpublished and unserved.
+Public tunnel traffic uses HTTPS to Cloudflare and plain HTTP from
+`cloudflared` to `http://caddy:80` inside the Docker network.
 
 - Root `/` returns `404`.
 - `/v1/*` rewrites to `/gomodel/v1/*`.
@@ -1062,11 +1064,12 @@ bind vLLM to the Docker bridge and update `CADDY_VLLM_UPSTREAM` to
 
 ### Security notes
 
-- **No LAN TLS yet.** On the LAN, master/managed keys, prompts, and responses
-  travel over plain HTTP on port `80`. Use a trusted LAN or VPN, or wait for the
-  `443` phase with Caddy's internal CA. When the Cloudflare Tunnel is used,
-  public clients get HTTPS at Cloudflare; the connector-to-Caddy hop is plain
-  HTTP but stays on the private Docker network.
+- **No LAN TLS; port `443` stays closed.** On the LAN, master/managed keys,
+  prompts, and responses travel over plain HTTP on port `80`. Use a trusted LAN
+  or VPN. Caddy never publishes or serves `443`; do not add a TLS listener or
+  port mapping. When the Cloudflare Tunnel is used, public clients get HTTPS at
+  Cloudflare; the connector-to-Caddy hop is plain HTTP but stays on the private
+  Docker network.
 - **The master key is powerful.** It can access the admin API and all models.
   Use managed keys from the dashboard for clients and rotate the master key if
   it is exposed.
@@ -1510,6 +1513,8 @@ Exposure checks:
 ```bash
 docker port localme-qwen-embed             # no output
 docker port localme-cloudflared            # no output
+docker port localme-caddy                  # 80/tcp only
+ss -ltn | grep -E ':443\b' || echo 443_closed   # no listener
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/qwen-embed   # 404
 ```
 
@@ -1642,6 +1647,7 @@ around 8 GiB GPU. If experts are on the SSD or memory is below the floor, see
 | 2026-12-14 | Document AnythingLLM prefixes as blank (`6f21c27`) | Qwen wants a newline before `Query:`; AnythingLLM's field is single-line. |
 | 2026-12-15 | Add permanent Cloudflare Tunnel connector with token in `.env.cloudflare` | Outbound-only remote access without router port forwarding; connector joins only the private `tunnel` network with Caddy so it can reach only `caddy:80`. Keeping the token out of `.env` prevents GoModel from receiving it through `env_file`. |
 | 2026-12-15 | Add the `openai.barsana.internal` Docker DNS alias to Caddy on the `tunnel` network | Gives a Cloudflare private-hostname route a stable origin name while keeping the tunnel restricted to Caddy; the alias is not published to the host or LAN. |
+| 2026-12-15 | Keep Caddy HTTP-only and leave port `443` closed | LAN TLS needs a certificate and client trust; remote HTTPS already terminates at Cloudflare. An unused TLS listener or published port would only widen the attack surface. |
 
 Keep this table updated when a behavior or boundary changes. Docs-only commits
 do not need an entry unless they change an operating decision.

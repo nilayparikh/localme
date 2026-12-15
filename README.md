@@ -72,7 +72,7 @@ over HTTPS through the Cloudflare hostname.
 
 - Linux host, such as a DGX Spark GB10, with a working NVIDIA GPU and driver.
 - Docker Engine 20.10+ with Compose v2 and GPU support.
-- Port `80` free. Port `443` is reserved for a later TLS phase.
+- Port `80` free. Port `443` is intentionally unpublished and must stay closed.
 - About 123 GiB for the Basalt pack, 2.7 GiB for the embedding GGUF, and space
   for images and build caches.
 - Roughly 75 GiB `MemAvailable` before Basalt, or 95 GiB before vLLM.
@@ -300,6 +300,8 @@ set -a; . ./.env; set +a
 curl -fsS https://localme.example.com/v1/models \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" | jq -r '.data[].id'
 docker port localme-cloudflared   # must print nothing
+docker port localme-caddy         # 80/tcp only
+ss -ltn | grep -E ':443\b' || echo 443_closed   # no listener
 docker run --rm --network localme_tunnel busybox:1.37 \
   wget -qO- -T 3 http://openai.barsana.internal/caddy/healthz   # returns ok
 ```

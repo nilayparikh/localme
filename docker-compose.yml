@@ -464,8 +464,8 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Unified LAN edge proxy. Port 80 only for now; 443 is reserved for a
-  # later phase with Caddy's internal CA.
+  # Unified LAN edge proxy. HTTP only: publish port 80 and nothing else.
+  # Port 443 is intentionally unpublished and unserved; do not add it.
   caddy:
     image: caddy:2.11.9-alpine
     container_name: localme-caddy
