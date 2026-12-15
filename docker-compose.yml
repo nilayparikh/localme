@@ -7,11 +7,12 @@ name: localme
 # of this stack can run at a time because of the pinned container names.
 #
 # Plain `docker compose up -d` starts Basalt, the local embedding server, plus
-# GoModel, Docling, and Caddy. vLLM is commented out below because only one
-# generation engine fits in the GB10's unified memory at a time. The embedding
-# service is additive and stays internal to GoModel. To switch engines, stop
-# the stack, swap the commented engine blocks, set LOCAL_ENGINE in .env, and
-# start again. The README has the exact commands. Never run both chat engines.
+# GoModel, Docling, Caddy, and the Cloudflare Tunnel connector. vLLM is
+# commented out below because only one generation engine fits in the GB10's
+# unified memory at a time. The embedding service is additive and stays
+# internal to GoModel. To switch engines, stop the stack, swap the commented
+# engine blocks, set LOCAL_ENGINE in .env, and start again. The README has the
+# exact commands. Never run both chat engines.
 #
 # vllm-download is intentionally unnamed: `compose run --rm` ignores the name.
 
@@ -482,6 +483,15 @@ services:
       CADDY_VLLM_UPSTREAM: ${CADDY_VLLM_UPSTREAM:-host.docker.internal:8000}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # Default network reaches the internal services; tunnel is shared only with
+    # cloudflared so the connector cannot resolve or reach them directly.
+    # The alias gives the tunnel a stable origin name for the private hostname
+    # openai.barsana.internal while keeping the Docker service name `caddy`.
+    networks:
+      default:
+      tunnel:
+        aliases:
+          - openai.barsana.internal
     volumes:
       - ./config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -498,8 +508,37 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Cloudflare Tunnel connector for remote access (remotely managed via token).
+  # Cloudflare routes the public hostname to http://caddy:80; ingress lives in
+  # the Cloudflare dashboard, not in a local config file. The connector joins
+  # only the private `tunnel` network and publishes no host port, so it can
+  # reach Caddy but not GoModel, Basalt, qwen-embed, Docling, or vLLM directly.
+  # The token is kept in a separate ignored file so GoModel's `env_file: .env`
+  # does not receive it. Rotate any token shared in chat/logs before use.
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    container_name: localme-cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    env_file:
+      - .env.cloudflare
+    depends_on:
+      caddy:
+        condition: service_healthy
+    networks:
+      - tunnel
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   gomodel_data:
   caddy_data:
   caddy_config:
   basalt_data:
+
+networks:
+  # Private bridge shared only by Caddy and cloudflared.
+  tunnel:

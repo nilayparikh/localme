@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+!.env.cloudflare.example
 .git
 .gitignore
 backups

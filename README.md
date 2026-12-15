@@ -9,11 +9,12 @@
 > for production, multi-user deployments, or anything that matters without
 > reviewing the code and configuration yourself.
 
-LocalmE is a Docker Compose stack for a self-hosted, LAN-only AI gateway on an
-NVIDIA DGX Spark GB10. **Caddy** is the single entry point on port `80`.
-**GoModel** fronts the providers, **Basalt** is the default local engine,
-**vLLM** is an optional local engine, **Qwen3-Embedding-4B** provides local
-embeddings through llama.cpp, and **Docling Serve** converts documents.
+LocalmE is a Docker Compose stack for a self-hosted AI gateway on an NVIDIA DGX
+Spark GB10. **Caddy** is the single entry point on port `80`. **GoModel** fronts
+the providers, **Basalt** is the default local engine, **vLLM** is an optional
+local engine, **Qwen3-Embedding-4B** provides local embeddings through
+llama.cpp, and **Docling Serve** converts documents. An outbound-only
+**Cloudflare Tunnel** connector can expose Caddy securely to the internet.
 
 ## What you get
 
@@ -25,6 +26,9 @@ embeddings through llama.cpp, and **Docling Serve** converts documents.
 - Cloud models through OpenCode Go, managed alongside the local models.
 - Document conversion at `/docling`, including a browser playground.
 - Dashboard keys, usage tracking, and model allowlists in GoModel.
+- Optional permanent remote access through Cloudflare Tunnel: outbound-only, no
+  router port forwarding, and only Caddy on port `80` is reachable by the
+  connector.
 
 ## At a glance
 
@@ -48,6 +52,8 @@ active engine is stopped, the request fails.
 ## Architecture
 
 ```text
+Internet ──HTTPS──► Cloudflare edge ──tunnel──► cloudflared ──┐
+                                                              ▼
 OpenAI SDK / curl ──────► Caddy :80 ──► /v1/*    ─┐ (rewritten to /gomodel/*)
 OpenCode / Claude Code ─► Caddy :80 ──► /gomodel ─┴► GoModel ─┬─► OpenCode Go
 curl / API client ──────► Caddy :80 ──► /vllm                 ├─► qwen-embed :8080 (internal)
@@ -57,7 +63,10 @@ curl / Browser ─────────► Caddy :80 ──► /docling  Docl
 
 Basalt and `qwen-embed` publish no host ports. GoModel is loopback-only on
 `8080`; LAN clients use Caddy. `/vllm/*` and direct port `8000` are operations
-escape hatches, not the client path.
+escape hatches, not the client path. The `cloudflared` connector joins a private
+`tunnel` network shared only with Caddy and publishes no host port, so it cannot
+reach the internal services directly. Remote clients use the same Caddy paths
+over HTTPS through the Cloudflare hostname.
 
 ## Requirements
 
@@ -70,6 +79,9 @@ escape hatches, not the client path.
 - `curl`, `jq` (optional but used below), and the Hugging Face CLI `hf`.
 - An OpenCode Go API key if you want cloud models. A local-only setup does not
   need one.
+- For remote access: a domain/zone on Cloudflare and a remotely-managed
+  Cloudflare Tunnel token. The stack starts `cloudflared` as a permanent
+  service; a blank or invalid token makes that container restart until fixed.
 
 ## Quick start
 
@@ -78,10 +90,16 @@ escape hatches, not the client path.
 ```bash
 cp .env.example .env
 chmod 600 .env
+cp .env.cloudflare.example .env.cloudflare
+chmod 600 .env.cloudflare
 openssl rand -hex 32
 ```
 
-Paste the generated value into `GOMODEL_MASTER_KEY` in `.env`. Then set:
+Paste the generated value into `GOMODEL_MASTER_KEY` in `.env`. Put the current
+Cloudflare Tunnel token in `.env.cloudflare` as `TUNNEL_TOKEN=...` (never in the
+main `.env`, which GoModel receives through `env_file`). If a tunnel token was
+ever shared in chat, logs, or a commit, rotate it in the Cloudflare dashboard
+first and disconnect existing replicas. Then set:
 
 ```dotenv
 # Optional: cloud chat and cloud embeddings
@@ -145,8 +163,10 @@ docker compose up -d
 docker compose ps
 ```
 
-Expected services: `basalt`, `qwen-embed`, `gomodel`, `docling-serve`, and
-`caddy` are up. vLLM is not started.
+Expected services: `basalt`, `qwen-embed`, `gomodel`, `docling-serve`, `caddy`,
+and `cloudflared` are up. vLLM is not started. `cloudflared` only becomes
+healthy/connected after `.env.cloudflare` has a valid tunnel token and a public
+or private-hostname route exists in Cloudflare.
 
 ### 6. Verify
 
@@ -198,6 +218,92 @@ vLLM ships commented out. Stop the stack, swap the engine blocks in
 The full procedure, including the embedding GPU caveat, is in
 [AGENTS.md](AGENTS.md#switching-engines).
 
+### 10. Remote access with Cloudflare Tunnel
+
+`cloudflared` runs as a permanent Compose service with `restart:
+unless-stopped`, `--no-autoupdate`, and no host ports. It joins only the private
+`tunnel` network shared with Caddy, so the only origin it can reach is
+`http://caddy:80`.
+
+Caddy is also reachable inside the tunnel network as
+`openai.barsana.internal:80`, a Docker DNS alias defined on Caddy in
+`docker-compose.yml`. This gives a Cloudflare private-hostname route a stable
+origin name. The alias exists only on the private `tunnel` network; it is not
+published to the host or the LAN.
+
+One-time Cloudflare dashboard setup:
+
+1. Confirm the domain/zone is active on Cloudflare. Permanent named tunnels
+   require a Cloudflare-managed domain; quick `trycloudflare.com` tunnels are
+   temporary.
+2. Go to **Networking → Tunnels**, select your tunnel, then **Routes → Add
+   route**. Choose **Published application** for public HTTPS access, or
+   **Private hostname** for Cloudflare One Client access.
+3. Set the hostname (for example `localme.example.com` for public, or
+   `openai.barsana.internal` for private), leave the path blank for the full
+   Caddy surface (or restrict paths), choose **HTTP**, and set the Service URL
+   to:
+
+   ```text
+   http://caddy:80
+   ```
+
+   Use `caddy:80`, not `localhost:80` (that is inside the connector container).
+   The equivalent private-network origin is `http://openai.barsana.internal:80`.
+   For a private hostname, the client device resolves the name through
+   Cloudflare One Client; the connector only needs the origin.
+4. Save. Cloudflare creates the proxied DNS record or private route.
+5. Start or recreate the tunnel connector and Caddy:
+
+   ```bash
+   docker compose up -d --force-recreate caddy
+   docker compose up -d cloudflared
+   docker compose ps caddy cloudflared
+   docker compose logs --tail=100 cloudflared
+   ```
+
+   Expect `Registered tunnel connection` log lines and a **Healthy** tunnel in
+   the Cloudflare dashboard. If the host firewall is restrictive, allow outbound
+   TCP/UDP `7844` to Cloudflare. No router port forwarding is needed.
+
+Remote clients use the same paths with HTTPS:
+
+```text
+OpenAI-compatible base URL:  https://localme.example.com/v1
+Anthropic-compatible base:   https://localme.example.com/gomodel
+GoModel dashboard:           https://localme.example.com/gomodel/admin/dashboard
+```
+
+With Cloudflare One Client, the same paths work under the private hostname, for
+example `https://openai.barsana.internal/v1`.
+
+Before exposing the hostname publicly:
+
+- A single hostname routed to `caddy:80` exposes every Caddy path, including
+  `/gomodel/*`, `/basalt/*`, `/docling/*`, and `/vllm/*`. Protect admin and
+  document paths with **Cloudflare Access** (or path-specific routes/WAF rules).
+- Set `DOCLING_API_KEY` in `.env` if Docling is reachable; it has no built-in
+  auth otherwise.
+- Do not expose `/vllm/*` publicly; it bypasses GoModel. Block it at Cloudflare
+  or ensure `VLLM_API_KEY` is set and Access-protected.
+- Caddy's LAN guard sees `cloudflared`'s Docker IP, not the visitor's public IP,
+  so `CADDY_ALLOWED_NETWORKS` does not authenticate remote users. Public auth is
+  GoModel keys plus Cloudflare Access/edge rules.
+- Keep `.env.cloudflare` mode `600` and ignored by git. Treat its token as a
+  password: anyone with it can run a connector for the tunnel.
+
+Verify from outside the LAN (for example, a phone on cellular):
+
+```bash
+curl -fsS https://localme.example.com/caddy/healthz
+set -a; . ./.env; set +a
+curl -fsS https://localme.example.com/v1/models \
+  -H "Authorization: Bearer $GOMODEL_MASTER_KEY" | jq -r '.data[].id'
+docker port localme-cloudflared   # must print nothing
+docker run --rm --network localme_tunnel busybox:1.37 \
+  wget -qO- -T 3 http://openai.barsana.internal/caddy/healthz   # returns ok
+```
+
 ## Configuration essentials
 
 | Variable | Required | Purpose |
@@ -214,6 +320,7 @@ The full procedure, including the embedding GPU caveat, is in
 | `EMBED_UBATCH` | No | Physical batch, default `8192`; lower it only if compute memory is tight. |
 | `CADDY_ALLOWED_NETWORKS` | No | Source CIDRs Caddy accepts. Add `100.64.0.0/10` for CGNAT tunnels. |
 | `DOCLING_API_KEY` | No | Optional shared key for Docling. |
+| `TUNNEL_TOKEN` (in `.env.cloudflare`) | For remote access | Remotely-managed Cloudflare Tunnel token. Never put it in `.env` or commit it. |
 
 `EMBED_CONTEXT` must match the `local_embed` provider's `context_window` in
 `config/gomodel/config.yaml`. The provider model lists and pricing live in that
@@ -368,6 +475,7 @@ docker compose logs -f basalt
 docker compose logs -f qwen-embed
 docker compose logs -f gomodel caddy
 docker compose logs -f docling-serve
+docker compose logs -f cloudflared
 ```
 
 ### Restart and recreate
@@ -381,7 +489,14 @@ docker compose up -d --force-recreate gomodel caddy
 
 Recreate `basalt` or `vllm` after changing their serving settings; recreate
 `qwen-embed` after changing `EMBED_*`; recreate `gomodel` after changing model
-aliases, provider endpoints, or credentials.
+aliases, provider endpoints, or credentials. After changing the token in
+`.env.cloudflare`, recreate `cloudflared` with
+`docker compose up -d --force-recreate cloudflared`. Recreate `caddy` after
+changing its networks.
+
+After editing the Cloudflare dashboard route or rotating the token, check
+`docker compose logs --tail=100 cloudflared` and the tunnel status in
+Cloudflare.
 
 ### Update images
 
@@ -391,7 +506,9 @@ docker compose up -d --wait --wait-timeout 1800
 ```
 
 The vLLM block is skipped while commented out. Basalt and `qwen-embed` are
-built locally; rebuild them when their pins change.
+built locally; rebuild them when their pins change. `cloudflared` is pinned to
+`cloudflare/cloudflared:2026.12.0`; change the tag/digest deliberately.
+`--no-autoupdate` disables in-container self-updates.
 
 ### Switch the local engine
 
@@ -446,19 +563,36 @@ Add `-v` only when you also want to delete the named data volumes.
 | Port `8000` already in use | Stop the old vLLM process before starting the Compose service. Never run both engines. |
 | Docling reports `no kernel image` | Use the CPU image and `DOCLING_DEVICE=cpu`, or update the NVIDIA driver. |
 | Port `80` already in use | Change `CADDY_HTTP_PORT` in `.env`, then recreate Caddy. |
+| `cloudflared` restarts or tunnel is Inactive | `.env.cloudflare` is missing/blank or the token was rotated. Put the current token in `.env.cloudflare`, then `docker compose up -d --force-recreate cloudflared`. |
+| Cloudflare hostname returns `404` or tunnel has no route | Add a Published application route in Cloudflare with Service URL `http://caddy:80`; the token alone does not define ingress. |
+| Cloudflare hostname returns `502`/bad gateway | `caddy` is unhealthy, not on the `tunnel` network, or the route uses `localhost:80`. Use `http://caddy:80` and recreate Caddy. |
+| Tunnel appears as the client in Caddy or LAN guard blocks it | Docker network is outside `CADDY_ALLOWED_NETWORKS`. Keep the default `172.16.0.0/12` or add the Compose tunnel subnet, then recreate Caddy. |
+| Public request redirects to Cloudflare Access login | An Access app protects that path. Use Access credentials/service token or allow the API path per your policy. |
 
 The full troubleshooting table, including Basalt memory and expert-cache
 failures, is in [AGENTS.md](AGENTS.md#13-troubleshooting).
 
 ## Security essentials
 
-- **No TLS yet.** Keys, prompts, and responses travel over plain HTTP on port
-  `80`. Use a trusted LAN or VPN.
+- **No LAN TLS yet.** LAN keys, prompts, and responses travel over plain HTTP on
+  port `80`; use a trusted LAN or VPN there. With Cloudflare Tunnel, public
+  clients use HTTPS terminated at Cloudflare, while the connector-to-Caddy hop
+  is plain HTTP inside the Docker network.
 - **The master key is powerful.** It can access the admin API and every model.
   Use managed keys for clients and rotate the master key if exposed.
-- **Caddy is the LAN gate.** It accepts only loopback, Docker bridge, RFC1918,
-  and IPv6 private/link-local sources by default. Do not remove
-  `CADDY_ALLOWED_NETWORKS` and expect the port mapping to filter clients.
+- **Caddy is the LAN gate, not the public auth gate.** It accepts loopback,
+  Docker bridge, RFC1918, and IPv6 private/link-local sources by default.
+  Tunnel traffic appears as the `cloudflared` container's Docker IP, so add
+  Cloudflare Access/edge rules to authenticate public users and protect admin
+  and Docling paths. Do not remove `CADDY_ALLOWED_NETWORKS` and expect the port
+  mapping to filter clients.
+- **Cloudflare Tunnel only reaches Caddy.** `cloudflared` joins only the private
+  `tunnel` network, publishes no host port, and should route only to
+  `http://caddy:80`. Keep its token in `.env.cloudflare` (mode `600`, ignored by
+  git), never in `.env` or documentation; rotate any token that was exposed.
+  One hostname routed to Caddy exposes all Caddy paths unless you restrict them
+  with Cloudflare Access/rules; block `/vllm/*` publicly and set
+  `DOCLING_API_KEY`.
 - **vLLM is privileged and on the host network.** Port `8000` listens on all
   host interfaces and `/vllm/*` bypasses GoModel. Keep it on a trusted network
   or firewall it. This isolation is a future change.
@@ -466,20 +600,22 @@ failures, is in [AGENTS.md](AGENTS.md#13-troubleshooting).
   `EMBED_API_KEY` and `BASALT_API_KEY` are internal credentials, not client
   keys.
 - **Docling fetches URLs you give it.** Callbacks are disabled, but the `http`
-  source kind still makes the container request caller-chosen addresses. The
-  Caddy LAN allowlist is the gate; `DOCLING_API_KEY` adds a shared secret.
-- **Do not commit `.env`.** Keep it mode `600`.
+  source kind still makes the container request caller-chosen addresses. On the
+  LAN the Caddy allowlist is the gate; for public access set `DOCLING_API_KEY`
+  and/or require Cloudflare Access.
+- **Do not commit `.env` or `.env.cloudflare`.** Keep both mode `600`.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` | Services, ports, volumes, and engine blocks |
+| `docker-compose.yml` | Services, ports, volumes, engine blocks, and the private Cloudflare `tunnel` network |
 | `config/caddy/Caddyfile` | Port-80 edge, LAN allowlist, and path routing |
 | `config/gomodel/config.yaml` | Model allowlists, metadata, pricing, redirect, logging policies |
 | `docker/basalt/` | Pinned Basalt image and entrypoint |
 | `docker/embed/` | Pinned llama.cpp image and entrypoint |
 | `.env.example` | Environment template |
+| `.env.cloudflare.example` | Cloudflare Tunnel token template (copy to `.env.cloudflare`) |
 | `README.md` | This user guide |
 | `AGENTS.md` | Maintainer and agent reference |
 
@@ -493,6 +629,7 @@ troubleshooting. Keep the two in sync when behavior changes.
 
 - [GoModel](https://github.com/enterpilot/gomodel) - AI gateway and reverse proxy
 - [Caddy](https://github.com/caddyserver/caddy) - port-80 edge and path routing
+- [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) - outbound-only remote access to Caddy
 - [spark-vllm-docker](https://github.com/eugr/spark-vllm-docker) - DGX Spark vLLM image and recipes
 - [vLLM](https://github.com/vllm-project/vllm) - OpenAI-compatible inference server
 - [Basalt](https://github.com/jesdga95/basalt) and [the Arm64/sm_121 DGX Spark fork](https://github.com/dingzhao100/basalt-arm-sm121-dgxspark) - default local inference engine
