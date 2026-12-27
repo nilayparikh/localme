@@ -3,8 +3,8 @@
 # Applications use dedicated prefixes:
 #   /v1               Standard OpenAI-compatible API (rewritten to GoModel)
 #   /gomodel          GoModel API, dashboard, assets, and health
-#   /basalt           Basalt dashboard, assets, and read-only data endpoints
-#   /vllm             vLLM OpenAI-compatible API and health
+#   /basalt           Basalt dashboard, assets, health, and read-only data endpoints
+#   /vllm             operations-only escape hatch for an external vLLM (not the client path)
 #   /docling          Docling Serve API, docs, and playground UI
 #   /caddy            Caddy edge health
 #
@@ -61,10 +61,16 @@
 		redir * /basalt/ 308
 	}
 
-	# Basalt dashboard, assets, and its read-only data endpoints. Basalt's
-	# model API is deliberately not proxied: all inference goes through
-	# GoModel's /v1 surface.
-	@basalt_dashboard path /basalt/ /basalt/web/* /basalt/fonts/* /basalt/health /basalt/metrics /basalt/slots /basalt/api/logs
+	# Basalt dashboard, assets, health, and its key-protected read-only data
+	# endpoints (v0.10.0 uses relative web/, fonts/, and api/ URLs under the
+	# dashboard). Basalt's model API and mutating controls are deliberately not
+	# proxied: all inference goes through GoModel's /v1 surface.
+	@basalt_dashboard path /basalt/ /basalt/api-monitor /basalt/api-monitor/ /basalt/web/* \
+ /basalt/fonts/* /basalt/health /basalt/api/health /basalt/metrics \
+ /basalt/slots /basalt/props /basalt/status /basalt/v1/status \
+ /basalt/openapi.json /basalt/api/logs /basalt/api/logs/stream \
+ /basalt/api/state/stream /basalt/api/monitor /basalt/api/docs/search \
+ /basalt/api/docs/read /basalt/api/salty/config
 	handle @basalt_dashboard {
 		uri strip_prefix /basalt
 		reverse_proxy basalt:8080 {
@@ -72,13 +78,16 @@
 		}
 	}
 
-	# vLLM health under its own prefix.
+	# External ops server health under /vllm. There is no bundled vLLM
+	# service; this is not the client path.
 	handle /vllm/healthz {
 		rewrite * /health
 		reverse_proxy {$CADDY_VLLM_UPSTREAM}
 	}
 
-	# vLLM OpenAI-compatible API. Strip /vllm before forwarding.
+	# Operations-only escape hatch: strip /vllm before forwarding to whatever
+	# external server listens on CADDY_VLLM_UPSTREAM. It bypasses GoModel and
+	# must not be exposed publicly. There is no bundled vLLM service.
 	@vllm path /vllm /vllm/*
 	handle @vllm {
 		uri strip_prefix /vllm

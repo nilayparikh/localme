@@ -1,0 +1,10 @@
+# Pinned runtime for Qwen3-TTS 0.6B CustomVoice on GB10 (sm_121, CUDA 13).
+# torch 2.9.1+cu130 comes from the PyTorch cu130 index (see Dockerfile).
+torch==2.9.1+cu130
+torchaudio==2.9.1
+qwen-tts==0.1.1
+transformers==4.57.3
+accelerate==1.12.0
+soundfile==0.13.1
+fastapi==0.121.3
+uvicorn[standard]==0.38.0

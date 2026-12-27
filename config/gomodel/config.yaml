@@ -29,62 +29,39 @@ logging:
   log_embedding_bodies: false
 
 providers:
-  # Optional vLLM engine. Commented out in docker-compose.yml by default and
-  # enabled only when LOCAL_ENGINE=vllm. vLLM uses host networking and has no
-  # host port of its own in this stack. Normally registered from VLLM_BASE_URL,
-  # but a declared provider takes precedence over the env registration of the
-  # same name, and only this file can attach model metadata. Without `modes`,
-  # the local model is absent from the ai-model-list catalog and carries no
-  # heuristic hint, so the dashboard leaves it unclassified instead of showing
-  # it under text generation.
-  #
-  # Variables are expanded at load time, so .env keeps driving the URL,
-  # key, and model id. The list below is authoritative for this provider:
-  # do NOT also set VLLM_MODELS in .env, an env list shadows this one and
-  # its metadata is dropped.
-  vllm:
-    type: vllm
-    base_url: "${VLLM_BASE_URL}"
-    api_key: "${VLLM_API_KEY:-}"
-    models:
-      # The same unqualified name Basalt serves. Clients use the shared
-      # redirect through GoModel; there is no vLLM-specific ID to pin.
-      - id: "${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}"
-        metadata:
-          display_name: "Qwen3.8 Flash Next (vLLM)"
-          modes: [chat]
-    resilience:
-      # There is no automatic failover: a stopped engine should return its
-      # error immediately instead of retrying into the same outage.
-      retry:
-        max_retries: 0
-      # A breaker left open by the previous engine could fast-fail the engine
-      # that was just started, so keep it off.
-      circuit_breaker:
-        enabled: false
-
-  # Default local engine. Basalt and vLLM are mutually exclusive on the GB10,
-  # and only one Compose block is uncommented at a time. GoModel keeps this
+  # Local engine: Basalt v0.10.0 serving Mistral 5 Nano. GoModel keeps this
   # allowlisted model in its catalog whether or not the engine is up; requests
   # fail with the provider error if it is stopped. Basalt publishes no host
   # port: GoModel reaches it at basalt:8080 on the Compose network. This
   # provider needs a non-empty BASALT_API_KEY: with a blank key GoModel skips
   # the whole declaration at startup.
   #
+  # The legacy Qwen/vLLM provider has been retired. /vllm/* in Caddy remains
+  # an operations-only escape hatch for an external server on port 8000, but it
+  # is not part of the GoModel catalog or client surface.
+  #
   # Type openai covers Basalt's OpenAI-compatible /v1 surface. GoModel's
   # Anthropic /v1/messages route translates into the same provider, so one
-  # block serves OpenAI, Responses, and Claude Code clients.
+  # block serves OpenAI, Responses, and Claude Code clients. The metadata
+  # advertises the 384K context, vision (image input), tools, structured
+  # output, reasoning, and prompt/checkpoint caching on /v1/models.
   basalt:
     type: openai
     base_url: "${BASALT_BASE_URL:-http://basalt:8080/v1}"
     api_key: "${BASALT_API_KEY:-}"
     models_mode: allowlist
     models:
-      - id: "${BASALT_MODEL_ALIAS:-qwen3.8-flash-next}"
+      - id: "${BASALT_MODEL_ALIAS:-local-llm}"
         metadata:
-          display_name: "Qwen3.8 Flash Next (Basalt)"
+          display_name: "Mistral 5 Nano (Basalt)"
           modes: [chat]
-          context_window: 262144
+          context_window: 393216
+          capabilities:
+            vision: true
+            function_calling: true
+            structured_output: true
+            reasoning: true
+            prompt_caching: true
     resilience:
       # No automatic failover. Keep retries at zero so a stopped engine fails
       # immediately; 400 is deliberately absent from retry_on_statuses: a
@@ -105,7 +82,7 @@ providers:
   # off-peak rate and doubles weekdays 01:00-04:00 and 06:00-10:00 UTC.
   # ModelPricing expects base rates to be the standard (peak) rates, so the
   # DeepSeek entries below carry peak rates as base and an off-peak window.
-  opencode_go:
+  opencode-go:
     type: opencode_go
     base_url: "${OPENCODE_GO_BASE_URL:-https://opencode.ai/zen/go/v1}"
     api_key: "${OPENCODE_GO_API_KEY:-}"
@@ -279,7 +256,7 @@ providers:
   # provider and the native opencode_go type does not implement /embeddings.
   # This OpenAI-compatible provider exists only to expose the embedding model;
   # it reuses the same OpenCode key.
-  opencode_embed:
+  opencode-embed:
     type: openai
     base_url: "https://opencode.ai/inference/go/openai/v1"
     api_key: "${OPENCODE_GO_API_KEY:-}"
@@ -295,11 +272,13 @@ providers:
             input_per_mtok: 0.01
             output_per_mtok: 0
 
-  # Local embedding engine. llama.cpp serves the official Qwen3-Embedding-4B
-  # Q5_K_M GGUF on the Compose default network; like Basalt, qwen-embed has no
-  # host port and Caddy has no route to it. GoModel is the only client entry
-  # point, at the standard /v1/embeddings path. The model ID keeps the provider
-  # prefix: local_embed/qwen3-embedding-4b.
+  # Local embedding engine. llama.cpp's llama-server hosts the official
+  # Qwen3-Embedding-4B Q5_K_M GGUF on the Compose default network; like Basalt,
+  # qwen-embed has no host port and Caddy has no route to it. GoModel is the
+  # only client entry point, at the standard /v1/embeddings path. The provider
+  # name identifies the hosting engine (`llama-cpp`), so the provider-qualified
+  # model ID is llama-cpp/qwen3-embedding-4b. Clients normally use the
+  # unqualified local-embeddings virtual alias declared below.
   #
   # The 32768 context here must match EMBED_CONTEXT in docker-compose.yml. That
   # is the model's published 32K maximum; llama.cpp handles it while the
@@ -307,7 +286,7 @@ providers:
   # dimensions; the OpenAI `dimensions` parameter is not implemented
   # server-side. Clients that need a smaller MRL dimension must truncate and
   # renormalize the returned vector.
-  local_embed:
+  llama-cpp:
     type: openai
     base_url: "${EMBED_BASE_URL:-http://qwen-embed:8080/v1}"
     api_key: "${EMBED_API_KEY:-}"
@@ -315,7 +294,7 @@ providers:
     models:
       - id: "${EMBED_MODEL_ALIAS:-qwen3-embedding-4b}"
         metadata:
-          display_name: "Qwen3 Embedding 4B (local)"
+          display_name: "Qwen3 Embedding 4B (llama.cpp)"
           family: qwen3
           modes: [embedding]
           context_window: 32768
@@ -327,17 +306,87 @@ providers:
       circuit_breaker:
         enabled: false
 
+  # Local ASR: NVIDIA Nemotron 3.5 ASR Streaming 0.6B served by the Nemotron
+  # ASR Streaming NIM (INT8 TensorRT on GB10, type=multi, auto language
+  # detection). The NIM speaks Riva gRPC only, so the internal asr-bridge
+  # exposes an OpenAI-compatible /v1/audio/transcriptions and
+  # /v1/realtime?intent=transcription surface. GoModel is the only client
+  # gateway: batch requests use /v1/audio/transcriptions, live audio uses
+  # /v1/realtime?intent=transcription&model=local-asr. The shared
+  # ASR_BRIDGE_API_KEY is an internal credential, not a client key.
+  nemotron-nim:
+    type: openai
+    base_url: "${ASR_BRIDGE_BASE_URL:-http://asr-bridge:8000/v1}"
+    api_key: "${ASR_BRIDGE_API_KEY:-}"
+    models_mode: allowlist
+    models:
+      - id: "${ASR_MODEL_ALIAS:-nemotron-3.5-asr-streaming-0.6b}"
+        metadata:
+          display_name: "Nemotron 3.5 ASR Streaming 0.6B (NIM)"
+          family: nemotron_asr
+          modes: [audio_transcription]
+          capabilities:
+            streaming: true
+    resilience:
+      retry:
+        max_retries: 0
+      circuit_breaker:
+        enabled: false
+
+  # Local TTS: Qwen3-TTS 0.6B CustomVoice (12Hz, 9 built-in speakers) served
+  # by the internal tts-bridge behind an OpenAI-compatible /v1/audio/speech
+  # surface. Like Basalt, qwen-embed, and nemotron-nim, tts-bridge publishes
+  # no host port and has no Caddy route; GoModel is the only client entry point.
+  # Clients normally use the local-tts virtual alias declared below. The
+  # TTS_BRIDGE_API_KEY is an internal credential, not a client key.
+  qwen3-tts:
+    type: openai
+    base_url: "${TTS_BRIDGE_BASE_URL:-http://tts-bridge:8000/v1}"
+    api_key: "${TTS_BRIDGE_API_KEY:-}"
+    models_mode: allowlist
+    models:
+      - id: "${TTS_MODEL_ALIAS:-qwen3-tts-0.6b-customvoice}"
+        metadata:
+          display_name: "Qwen3-TTS 0.6B CustomVoice"
+          family: qwen3_tts
+          modes: [audio_speech]
+    resilience:
+      retry:
+        max_retries: 0
+      circuit_breaker:
+        enabled: false
+
 virtual_models:
-  # One client-facing name for whichever local engine is active. This is a
-  # plain redirect, not a failover chain: GoModel sends every request to the
-  # provider named by LOCAL_ENGINE and returns that provider's error if the
-  # engine is down. Both engines serve the same unqualified name.
-  #
-  # Switch engines by swapping the commented blocks in docker-compose.yml,
-  # setting LOCAL_ENGINE=basalt or vllm in .env, and recreating GoModel. No
-  # client configuration changes.
-  - source: "${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}"
-    target: "${LOCAL_ENGINE:-basalt}/${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}"
+  # One client-facing name for the local chat engine. This is a plain redirect
+  # to Basalt, not a failover chain: GoModel returns Basalt's error if the
+  # engine is down. The Basalt provider serves the same unqualified alias.
+  - source: "${LOCAL_MODEL_ALIAS:-local-llm}"
+    target: "basalt/${LOCAL_MODEL_ALIAS:-local-llm}"
     # Agent requests may take minutes (tool calls, long generations).
     timeout: 1800
+    response_header_timeout: 600
+
+  # One client-facing name for local embeddings, matching the same pattern as
+  # local-llm. It redirects to the llama-cpp provider; there is no fallback.
+  - source: "${LOCAL_EMBEDDINGS_ALIAS:-local-embeddings}"
+    target: "llama-cpp/${EMBED_MODEL_ALIAS:-qwen3-embedding-4b}"
+    # 32K-token embedding requests can be slow; allow generous timeouts.
+    timeout: 600
+    response_header_timeout: 600
+
+  # One client-facing name for local ASR, mirroring local-llm and
+  # local-embeddings. It redirects to the NIM bridge provider; there is no
+  # fallback to another engine.
+  - source: "${LOCAL_ASR_ALIAS:-local-asr}"
+    target: "nemotron-nim/${ASR_MODEL_ALIAS:-nemotron-3.5-asr-streaming-0.6b}"
+    timeout: 600
+    response_header_timeout: 600
+
+  # One client-facing name for local text-to-speech, mirroring local-llm,
+  # local-embeddings, and local-asr. Redirects to the qwen3-tts provider;
+  # there is no fallback to another engine. A long utterance or a slow first
+  # CUDA generation can take minutes, so allow generous timeouts.
+  - source: "${LOCAL_TTS_ALIAS:-local-tts}"
+    target: "qwen3-tts/${TTS_MODEL_ALIAS:-qwen3-tts-0.6b-customvoice}"
+    timeout: 600
     response_header_timeout: 600

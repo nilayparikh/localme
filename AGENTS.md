@@ -15,7 +15,7 @@ silently.
 3. [Configuration sources and precedence](#3-configuration-sources-and-precedence)
 4. [Model catalog, IDs, and pricing](#4-model-catalog-ids-and-pricing)
 5. [Basalt engine](#5-basalt-engine)
-6. [vLLM engine](#6-vllm-engine)
+6. [External vLLM and `/vllm/*`](#6-external-vllm-and-vllm)
 7. [Local embeddings](#7-local-embeddings)
 8. [GoModel gateway](#8-gomodel-gateway)
 9. [Caddy edge](#9-caddy-edge)
@@ -32,46 +32,74 @@ silently.
 These are the current design constraints. Treat them as load-bearing.
 
 1. **GoModel is the only client-facing inference gateway.**
-   Caddy exposes `/v1/*` and `/gomodel/*`, and both lead to GoModel. Basalt and
-   `qwen-embed` have no host ports and no client-facing Caddy routes.
-   `/vllm/*` is an operations-only escape hatch, not the client path.
+   Caddy exposes `/v1/*` and `/gomodel/*`, and both lead to GoModel. Basalt,
+   `qwen-embed`, `nemotron-nim`, and `asr-bridge` have no host ports and no
+   client-facing Caddy routes. `/vllm/*` is an operations-only escape hatch for
+   an external server, not the client path. There is no bundled vLLM service.
 
-2. **One shared local model name.**
-   Clients use `LOCAL_MODEL_ALIAS` (default `qwen3.8-flash-next`), never an
-   engine-qualified ID. GoModel redirects that name to the provider selected by
-   `LOCAL_ENGINE` (`basalt` by default, `vllm` when switched). Both engines
-   serve the same unqualified name.
+2. **One shared local chat model name.**
+   Clients use `LOCAL_MODEL_ALIAS` (default `local-llm`), never an
+   engine-qualified ID. GoModel redirects that name to the `basalt` provider.
+   The `basalt` provider serves the same unqualified name.
 
-3. **Basalt is the default local engine.**
-   Plain `docker compose up -d` starts Basalt. vLLM ships commented out.
+3. **Basalt v0.10.0 serving Mistral 5 Nano is the only bundled local chat
+   generation engine.**
+   Plain `docker compose up -d` starts Basalt (cold boot starts it before the
+   other services). There is no alternate local chat engine block and no engine
+   switching flag. The retired Qwen 3.8 / vLLM setup is not part of the active
+   stack. The local ASR service (invariant 21) is a separate speech-recognition
+   NIM, not a second chat generation engine.
 
-4. **Engine switching is manual and has no failover.**
-   Basalt and vLLM both need most of the GB10's unified memory and must never
-   run together. If the selected engine is stopped, requests fail; GoModel does
-   not silently use the other engine.
+4. **No automatic failover.**
+   GoModel sends the local alias only to Basalt. If Basalt is stopped or still
+   loading, requests fail; GoModel does not silently fall back to another
+   provider. Basalt uses `max_retries: 0` and a disabled circuit breaker so a
+   stopped engine fails fast and a breaker cannot get stuck open.
 
-5. **vLLM serves only the shared alias.**
-   The vLLM command sets `--served-model-name` to `LOCAL_MODEL_ALIAS` only.
-   There is no `VLLM_SERVED_MODEL` setting and no vLLM-specific model ID to pin.
-   Clients cannot pin vLLM through a qualified ID.
+5. **The local chat alias and GoModel metadata move together.**
+   GoModel exposes `basalt/<LOCAL_MODEL_ALIAS>` and the exact virtual
+   `<LOCAL_MODEL_ALIAS>`. The virtual model has a `1800` second timeout and a
+   `600` second response-header timeout so long agent/tool calls are not cut
+   short. The Basalt metadata advertises `context_window: 393216`, chat mode,
+   display name `Mistral 5 Nano (Basalt)`, and vision/tools/structured-output/
+   reasoning/prompt-caching capabilities.
 
-6. **Client-facing model IDs are lowercase with hyphens; version dots remain.**
-   Example: `qwen3.8-flash-next`. Display names and upstream repository/file
-   names keep their original casing.
+6. **Model IDs and provider keys use lowercase with hyphens; version dots
+   remain.**
+   Unqualified client-facing aliases (`local-llm`, `local-embeddings`,
+   `local-asr`, `local-tts`) and GoModel provider-qualified model IDs
+   (`basalt/...`, `llama-cpp/...`, `nemotron-nim/...`, `qwen3-tts/...`,
+   `opencode-go/...`, `opencode-embed/...`) use hyphens, never underscores.
+   Environment variable names and GoModel provider `type` values remain
+   uppercase/snake_case as required by GoModel and Compose (for example
+   `OPENCODE_GO_API_KEY` and `type: opencode_go`). Display names and upstream
+   repository/file names keep their original casing.
 
-7. **Provider names stay stable.**
-   The GoModel providers are `vllm`, `basalt`, `local_embed`, `opencode_go`,
-   and `opencode_embed`. Do not rename them casually; provider names are part
-   of model IDs and client configuration.
+7. **Provider names stay stable once chosen.**
+   The GoModel providers are `basalt`, `llama-cpp`, `nemotron-nim`,
+   `qwen3-tts`, `opencode-go`, and `opencode-embed`. The old `vllm` provider is retired.
+   The underscore provider keys `local_embed`, `opencode_go`, and
+   `opencode_embed` were normalized to lowercase-hyphen names; no compatibility
+   aliases are kept.
+   GoModel may still resolve a provider by its internal `type` name (for
+   example `opencode_go`), but that is not a supported client ID; clients and
+   managed-key allowlists must use the hyphenated provider key. Do not rename
+   providers casually; provider names are part of model IDs and client
+   configuration.
 
 8. **Local embeddings are internal-only.**
-   Clients reach them only through GoModel at `/v1/embeddings`, using
-   `local_embed/qwen3-embedding-4b`. The `qwen-embed` service publishes no host
+   Clients reach them only through GoModel at `/v1/embeddings`, using the exact
+   virtual alias `LOCAL_EMBEDDINGS_ALIAS` (default `local-embeddings`), which
+   redirects to `llama-cpp/<EMBED_MODEL_ALIAS>` (default
+   `llama-cpp/qwen3-embedding-4b`). The virtual model has a `600` second timeout
+   and a `600` second response-header timeout. The embedding metadata advertises
+   `context_window: 32768`, embedding mode, and display name
+   `Qwen3 Embedding 4B (llama.cpp)`. The `qwen-embed` service publishes no host
    port and has no Caddy route. `EMBED_API_KEY` is an internal credential, not
    a client key.
 
 9. **Embedding context and GoModel metadata move together.**
-   `EMBED_CONTEXT` in Compose must equal the `local_embed` provider's
+   `EMBED_CONTEXT` in Compose must equal the `llama-cpp` provider's
    `context_window` in `config/gomodel/config.yaml`. Current values are
    `32768` and `32768`.
 
@@ -96,33 +124,56 @@ These are the current design constraints. Treat them as load-bearing.
     and the tunnel-to-Caddy hop is plain HTTP inside the private Docker
     network.
 
-14. **`.env` and `.env.cloudflare` are never printed, committed, or copied into
-    documentation.**
-    Both are ignored by `.gitignore` and should be mode `600`. The tunnel token
-    stays in `.env.cloudflare`, never in `.env`, because GoModel loads every
-    variable from `.env` through `env_file`.
+14. **`.env`, `.env.cloudflare`, and `.env.ngc` are never printed, committed,
+    or copied into documentation.**
+    All three are ignored by `.gitignore` and should be mode `600`. The tunnel
+    token stays in `.env.cloudflare` and the `NGC_API_KEY` in `.env.ngc`, never
+    in `.env`, because GoModel loads every variable from `.env` through
+    `env_file`.
 
 15. **Request bodies for audio and embeddings are never persisted.**
     `logging.log_audio_bodies` and `logging.log_embedding_bodies` are pinned
     `false` in `config/gomodel/config.yaml`.
 
-16. **One engine owns the GPU at a time.**
-    Basalt needs roughly 75 GiB `MemAvailable` before start; vLLM needs roughly
-    95 GiB. On cold boot, start Basalt first, wait for health, then start
-    `qwen-embed` and the rest so Basalt can size its expert cache first.
+16. **One generation engine owns the GPU at a time, and 384K has a memory
+    budget.**
+    Validated on 2026-12-22, the 384K Mistral 5 Nano stack kept all routed
+    experts on the GPU tier (`0.00 GiB` in RAM or file), used about `52.7 GiB`
+    for Basalt in `nvidia-smi`, and left about `50 GiB` `MemAvailable` on the
+    121 GiB DGX Spark GB10 after the full default stack started (Docling idle).
+    The conservative planning budget remains ~79-80 GiB for Basalt and 92-94 GiB
+    for the whole stack, leaving about 28-32 GiB headroom for the OS, the
+    embedding server (~8 GiB), Docling under load, and the local ASR NIM
+    (~8-12 GiB budget; measured ~9 GiB for `batch_size=32`), and the Qwen3-TTS
+    0.6B CustomVoice bridge (~4-6 GiB estimated). Start Basalt first
+    on a cold boot and confirm
+    roughly 85 GiB `MemAvailable` before starting it at 384K. Never run a second
+    generation engine beside Basalt. Fall back to 256K only if 384K is not
+    viable; update the GoModel `context_window` when changing the context.
 
-17. **vLLM port `8000` remains exposed until an isolation change.**
-    The container uses host networking and listens on `0.0.0.0:8000`. Caddy's
-    `/vllm/*` route bypasses GoModel. Do not present either path as the client
-    surface. Isolating or removing this bypass is a separate, deliberate task.
+17. **Mistral 5 on Basalt v0.10.0 has a fixed serving shape.**
+    `BASALT_MAX_CONTEXT` defaults to `393216` (384K), `BASALT_MAX_RUNNING` to
+    `2`, `BASALT_KV` to `fp8` (or `int8`), `BASALT_KV_POOL` must be `on`,
+    `BASALT_VISION` must be `dynamic`, and `BASALT_MEDIA_CACHE=true`.
+    Prefix/checkpoint caching is enabled with `--prompt-cache 6` and
+    `--checkpoint-pool-mib 4096`; conversation caches default to `0` MiB RAM
+    and disk. Legacy fork settings and lossy routing flags are rejected. See
+    [Basalt engine](#5-basalt-engine).
 
-18. **The first client path is the OpenAI surface.**
+18. **Basalt v0.10.0 is wrapped from the official prebuilt release archive.**
+    Do not compile Basalt or CUDA locally. `docker/basalt/Dockerfile` pins the
+    official arm64/sm_121 archive, `uv`, and the CUDA runtime base by checksum.
+    The runtime omits FFmpeg because Mistral 5 Nano supports images only, runs
+    as uid/gid `1000`, keeps `/opt/basalt` root-owned and read-only, mounts
+    `/models` read-only, and writes runtime state only under `/data`.
+
+19. **The first client path is the OpenAI surface.**
     `http://<host>/v1` is the preferred base URL. `/gomodel/v1` is the native
     GoModel-prefixed equivalent. The Anthropic-compatible base is
     `http://<host>/gomodel` without `/v1`. With Cloudflare Tunnel, replace
     `http://<host>` with the public HTTPS tunnel hostname.
 
-19. **Cloudflare Tunnel reaches only Caddy on port `80`.**
+20. **Cloudflare Tunnel reaches only Caddy on port `80`.**
     `cloudflared` is a permanent Compose service on the private `tunnel`
     network shared only with Caddy. It publishes no host port, uses
     `--no-autoupdate`, and its published or private-hostname route must target
@@ -135,6 +186,32 @@ These are the current design constraints. Treat them as load-bearing.
     sees the connector's Docker IP, not the public client's IP, so it is not a
     public authentication gate.
 
+21. **Local ASR is the NVIDIA Speech NIM behind an OpenAI-compatible bridge.**
+    `nemotron-nim` serves `nvidia/nemotron-3.5-asr-streaming-0.6b` with the
+    `type=multi,batch_size=32` INT8 TensorRT profile on GB10 (cc 12.1), needing
+    NVAIE and `NGC_API_KEY` in `.env.ngc`. It speaks Riva gRPC only, so the
+    internal `asr-bridge` translates OpenAI `/v1/audio/transcriptions` and
+    `/v1/realtime?intent=transcription` to `StreamingRecognize` with 16 kHz mono
+    PCM16 input and auto language detection by default. Clients use the exact
+    virtual alias `LOCAL_ASR_ALIAS` (default `local-asr`), which redirects to
+    `nemotron-nim/nemotron-3.5-asr-streaming-0.6b`. Both containers publish no
+    host port and have no Caddy route; `ASR_BRIDGE_API_KEY` is an internal
+    credential. There is no bypass/passthrough route for live audio: realtime
+    transcription goes through GoModel's `/v1/realtime` with GoModel keys,
+    allowlists, and usage tracking.
+
+22. **Local TTS is Qwen3-TTS 0.6B CustomVoice behind an OpenAI-compatible bridge.**
+    `tts-bridge` runs `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` in bfloat16 on CUDA
+    13 with the official `qwen-tts` package (9 preset speakers, 24 kHz mono
+    output) and serves `/v1/audio/speech`, `/v1/audio/voices`, and `/v1/models`.
+    Clients use the exact virtual alias `LOCAL_TTS_ALIAS` (default `local-tts`),
+    which redirects to `qwen3-tts/<TTS_MODEL_ALIAS>` (default
+    `qwen3-tts/qwen3-tts-0.6b-customvoice`), through GoModel's `/v1/audio/speech`.
+    `tts-bridge` publishes no host port and has no Caddy route;
+    `TTS_BRIDGE_API_KEY` is an internal credential. There is no bypass route and
+    no failover; `logging.log_audio_bodies: false` keeps generated audio out of
+    the GoModel request log.
+
 ## 2. Architecture and routing
 
 ```text
@@ -144,28 +221,31 @@ Browser ───────────────► Caddy :80 ──► /go
 Browser ───────────────► Caddy :80 ──► /basalt   Basalt dashboard
 OpenAI SDK / curl ──────► Caddy :80 ──► /v1/*    ─┐ (rewritten to /gomodel/*)
 OpenCode / Claude Code ─► Caddy :80 ──► /gomodel ─┴► GoModel ─┬─► OpenCode Go
-curl / API client ──────► Caddy :80 ──► /vllm                 ├─► qwen-embed :8080 (local embeddings, internal-only)
-curl / Browser ─────────► Caddy :80 ──► /docling  Docling Serve ├─► vLLM :8000 (optional)
-                                                               └─► Basalt :8080 (default)
+                                                              ├─► Basalt :8080 (Mistral 5 Nano)
+                                                              ├─► qwen-embed :8080 (internal)
+                                                               ├─► tts-bridge :8000 (internal)
+                                                              └─► asr-bridge :8000 ─► nemotron-nim :50051 (gRPC, internal)
+curl / API client ──────► Caddy :80 ──► /vllm    external ops server (optional)
+curl / Browser ─────────► Caddy :80 ──► /docling  Docling Serve
 ```
 
 Caddy joins both the default Compose network and the private `tunnel` network;
 `cloudflared` joins only `tunnel`. Caddy's `tunnel` membership also carries the
 `openai.barsana.internal` DNS alias, giving a private-hostname route a stable
 origin name. The tunnel can therefore resolve and reach Caddy only, while Caddy
-reaches GoModel, Basalt, embeddings, Docling, and vLLM over the default network.
-Remote traffic enters the same Caddy path routes over Cloudflare-terminated
-HTTPS.
+reaches GoModel, Basalt, embeddings, Docling, and an external `/vllm` target
+over the host/default network. Remote traffic enters the same Caddy path
+routes over Cloudflare-terminated HTTPS.
 
 Caddy routes by path on port `80`:
 
 | Path | Upstream | Purpose |
 |---|---|---|
 | `/` | none | Responds `404`; no UI |
-| `/v1` and `/v1/*` | GoModel | Rewritten to `/gomodel/*`; standard OpenAI client surface, including embeddings |
+| `/v1` and `/v1/*` | GoModel | Rewritten to `/gomodel/*`; standard OpenAI client surface, including embeddings, audio transcriptions/speech, and `/v1/realtime` WebSocket transcription |
 | `/gomodel` and `/gomodel/*` | GoModel | API, health, assets, dashboard |
 | `/basalt/*` | Basalt | Dashboard, assets, health, and key-protected read-only data endpoints; prefix stripped |
-| `/vllm` and `/vllm/*` | vLLM, direct | Operations only; prefix stripped; bypasses GoModel |
+| `/vllm` and `/vllm/*` | external ops server | Operations only; prefix stripped; bypasses GoModel; no bundled service |
 | `/docling/*` | Docling Serve | API, docs, and playground UI; prefix stripped |
 | `/caddy/healthz` | Caddy | Edge liveness |
 
@@ -176,9 +256,12 @@ Path rules:
   dashboard live under `/gomodel/*`. Caddy rewrites `/v1/*` to `/gomodel/v1/*`
   so stock OpenAI clients work at `http://<host>/v1`.
 - Bare `/basalt` redirects `308` to `/basalt/` so the dashboard's relative
-  URLs resolve. Basalt's model API is deliberately not proxied.
+  URLs resolve. The dashboard proxies only assets, health, and key-protected
+  read-only data endpoints from the Basalt v0.10.0 server; Basalt's model API
+  and mutating controls are deliberately not proxied.
 - Bare `/docling` redirects `308` to `/docling/ui/`. The trailing slash matters.
-- `/vllm/*` is not the client path. It bypasses GoModel keys and allowlists.
+- `/vllm/*` is not the client path. It bypasses GoModel keys and allowlists,
+  and there is no bundled server behind it by default.
 - Caddy enforces `CADDY_ALLOWED_NETWORKS` with `remote_ip` plus `abort` ordered
   before the route handlers. Compose cannot filter published ports by source
   CIDR, so this is the real LAN gate. The `cloudflared` connector's Docker IP
@@ -201,24 +284,34 @@ Network exposure:
 | GoModel | `127.0.0.1:8080` only | Caddy `/v1` and `/gomodel` |
 | Basalt | none | GoModel only; dashboard via Caddy `/basalt/` |
 | `qwen-embed` | none | GoModel `/v1/embeddings` only |
-| vLLM | `0.0.0.0:8000` with host networking | GoModel `/v1` normally; `/vllm/*` and direct `8000` for operations |
+| `nemotron-nim` | none | `asr-bridge` gRPC `50051` only; health on internal `9000` |
+| `asr-bridge` | none | GoModel `/v1/audio/transcriptions` and `/v1/realtime` only |
+| `tts-bridge` | none | GoModel `/v1/audio/speech` and `/v1/audio/voices` only |
 | Docling | none | Caddy `/docling/*` |
+| external `/vllm` server | host port `8000` if run separately | Operations only; never the client path |
 
 ### Host requirements
 
-- Linux host, such as a DGX Spark GB10.
+- Linux Arm64 host, specifically a DGX Spark GB10 (compute capability 12.1).
 - NVIDIA GPU and driver with a working `nvidia-smi`, plus Docker GPU support.
+  The Basalt v0.10.0 archive requires CUDA 13 and driver `>= 580.95.05`; the
+  runtime base is `nvidia/cuda:13.0.2-runtime-ubuntu24.04`.
 - Docker Engine 20.10+ with Compose v2; the file uses `host-gateway` and GPU
   device reservations.
 - Port `80` free. Port `443` is intentionally unpublished and must stay closed.
-- Loopback port `8080` for the GoModel fallback, and vLLM port `8000` until
-  the isolation phase.
-- About 18 GB for the vLLM image, 100 GB for the model cache, a few GB for
-  compile caches, and about 9 GB for the Docling Serve CUDA image.
-- About 123 GiB for the Basalt `.basalt` pack, plus a multi-GB image and build
-  cache. The pack is read-only.
-- About 2.7 GiB for the embedding GGUF, roughly 8 GiB resident beside Basalt,
-  and a multi-GB llama.cpp image/build cache.
+- Loopback port `8080` for the GoModel fallback.
+- About 55.15 GiB for the Mistral 5 Nano `.basalt` pack, 2.7 GiB for the
+  embedding GGUF, ~3 GiB for the NIM's cached `type=multi,batch_size=32` INT8
+  model profile, and space for images, Python wheels, and build caches.
+- Around 121 GiB of unified memory on the GB10. The conservative 384K budget
+  is ~79-80 GiB for Basalt and ~92-94 GiB total, leaving ~28-32 GiB headroom
+  for the OS, embeddings, Docling, and the local ASR NIM (measured ~9 GiB for
+  `batch_size=32`: ~5.9 GiB container RSS plus ~4 GiB GPU). The 2026-12-22
+  live validation measured ~52.7 GiB for Basalt and ~50 GiB `MemAvailable`
+  before ASR; with NIM up, ~41 GiB `MemAvailable` remains. Confirm roughly 85
+  GiB `MemAvailable` before a cold Basalt start.
+- An NVIDIA AI Enterprise (NVAIE) license and `NGC_API_KEY` for the Speech NIM,
+  stored only in `.env.ngc` (mode `600`).
 - Docling GPU conversions need an NVIDIA driver `>= 580` (CUDA 13 image).
 - An OpenCode Go key is optional for a local-only setup.
 - For remote access: a Cloudflare-managed domain/zone and a remotely-managed
@@ -237,12 +330,15 @@ Network exposure:
 | GoModel Anthropic-compatible | `http://<host>/gomodel` | No `/v1`; clients append `/v1/messages`. |
 | GoModel dashboard | `http://<host>/gomodel/admin/dashboard` | Sign in with the master key. |
 | GoModel health | `http://<host>/gomodel/health` | `/gomodel/healthz` is an alias. |
-| Local chat via GoModel | `http://<host>/v1` | Use `qwen3.8-flash-next`. |
-| Local embeddings via GoModel | `http://<host>/v1/embeddings` | Use `local_embed/qwen3-embedding-4b`. |
-| Basalt dashboard | `http://<host>/basalt/` | Monitoring only; enter `BASALT_API_KEY`. |
+| Local chat via GoModel | `http://<host>/v1` | Use `local-llm`. |
+| Local embeddings via GoModel | `http://<host>/v1/embeddings` | Use `local-embeddings` (or `llama-cpp/qwen3-embedding-4b`). |
+| Local ASR batch via GoModel | `http://<host>/v1/audio/transcriptions` | Use `local-asr` (or `nemotron-nim/nemotron-3.5-asr-streaming-0.6b`). `json`, `text`, `verbose_json` (word timestamps), and `stream=true` SSE. |
+| Local ASR live via GoModel | `ws://<host>/v1/realtime?intent=transcription&model=local-asr` | OpenAI Realtime transcription events over WebSocket with a GoModel key; 16 kHz mono PCM16. |
+| Local TTS via GoModel | `http://<host>/v1/audio/speech` | Use `local-tts`; 9 preset voices (default `vivian`), `wav`/`mp3`/`flac`/`pcm`/`aac`/`opus`. |
+| Local TTS voices via GoModel | `http://<host>/v1/audio/voices?model=local-tts` | GoModel voice discovery extension; requires a GoModel key. |
+| Basalt dashboard | `http://<host>/basalt/` | Monitoring only; enter `BASALT_API_KEY` for protected views. |
 | Basalt health | `http://<host>/basalt/health` | No key required. |
-| vLLM direct via Caddy | `http://<host>/vllm/v1` | Operations only; bypasses GoModel. |
-| vLLM direct host port | `http://<host>:8000/v1` | Exposed until the isolation phase. |
+| External `/vllm` via Caddy | `http://<host>/vllm/v1` | Operations only; bypasses GoModel; no bundled service. |
 | Docling API | `http://<host>/docling` | Append `/v1/convert/...`, `/v1/status/...`, etc. |
 | Docling UI | `http://<host>/docling/ui/` | Trailing slash matters. |
 | Docling docs | `http://<host>/docling/docs` | Interactive API reference. |
@@ -255,10 +351,11 @@ Network exposure:
 
 | Source | Owns | Notes |
 |---|---|---|
-| `.env` | Secrets, endpoints, runtime switches, model paths | Never commit. Compose loads it for every container that declares `env_file`. |
+| `.env` | Secrets, endpoints, runtime switches, model paths | Never commit. Compose loads it for every container that declares `env_file` and for `${...}` interpolation. |
 | `.env.example` | Documented template and defaults | Safe to commit. Keep comments aligned with runtime behavior. |
 | `.env.cloudflare` | Cloudflare Tunnel token | Never commit; mode `600`. Separate from `.env` so GoModel's `env_file` does not receive it. Only `cloudflared` reads it via `env_file`. Template: `.env.cloudflare.example`. |
-| `docker-compose.yml` | Service wiring, ports, mounts, health checks, default engine values | Comments explain the memory and safety constraints. |
+| `.env.ngc` | `NGC_API_KEY` for the Speech NIM | Never commit; mode `600`. Separate from `.env` so GoModel's `env_file` does not receive the NVIDIA credential. Only `nemotron-nim` reads it via `env_file`. |
+| `docker-compose.yml` | Service wiring, ports, mounts, health checks, Basalt/embedding/NIM defaults | Comments explain the memory and safety constraints. |
 | `config/gomodel/config.yaml` | Provider model allowlists and metadata, virtual redirect, logging policies | Mounted read-only. Environment variables generally win, but an env `<PROVIDER>_MODELS` list replaces the YAML list and drops metadata. |
 | `config/caddy/Caddyfile` | Edge routing and LAN allowlist | Mounted read-only. |
 | `docker/*/Dockerfile` and `docker/*/entrypoint.sh` | Pinned builds, validation, command shape | The pins are part of the reproducibility story. |
@@ -267,34 +364,47 @@ Precedence rules that matter:
 
 - GoModel provider declarations in `config.yaml` take precedence over the
   env-based registration of the same provider name. Only the YAML declaration
-  can attach model metadata such as `modes`, context limits, and prices.
-- `OPENCODE_GO_MODELS`, `VLLM_MODELS`, and `BASALT_MODELS` are intentionally
-  not passed from Compose. Setting one would shadow the YAML allowlist and drop
-  its metadata.
+  can attach model metadata such as `modes`, capabilities, context limits, and
+  prices.
+- `OPENCODE_GO_MODELS`, `BASALT_MODELS`, and the retired `VLLM_MODELS` are
+  intentionally not passed from Compose. Setting one would shadow the YAML
+  allowlist and drop its metadata. Remove stale `VLLM_*`, `LOCAL_ENGINE`, and
+  legacy Basalt fork variables from an existing `.env`.
 - `OPENCODE_API_KEY` is mapped by Compose to `OPENCODE_GO_API_KEY`, with a
   fallback to an existing `OPENCODE_GO_API_KEY` name for older `.env` files.
-- `VLLM_MODEL` is the canonical Hugging Face load path, not the API-facing
-  model ID. vLLM serves `LOCAL_MODEL_ALIAS` only.
-- `BASALT_MODEL_ALIAS` defaults to `LOCAL_MODEL_ALIAS`. Unless deliberately
-  overridden, both engines serve exactly the same name.
+- `BASALT_MODEL_ALIAS` defaults to `LOCAL_MODEL_ALIAS`. Keep both names
+  identical (`local-llm` by default).
 - A non-empty `BASALT_API_KEY` is required for GoModel to declare the Basalt
-  provider. A blank key makes GoModel skip the declaration.
+  provider and for Basalt's protected dashboard/API routes. A blank key makes
+  GoModel skip the declaration and leaves Basalt unprotected.
 - A non-empty `EMBED_API_KEY` is required by both GoModel and `qwen-embed`.
   A blank key prevents `qwen-embed` from starting.
+- `BASALT_MODEL_HOST_DIR` is mounted read-only at `/models`; the wrapper image
+  contains no model file. `EMBED_MODEL_HOST_DIR` is likewise read-only at
+  `/models` for `qwen-embed`.
 
 Restart vs recreate:
 
 - `docker compose restart <service>` restarts the process but does not reload
-  `.env` or a changed `config.yaml`.
+  `.env` or `.env.cloudflare`. Prefer recreate for any config change.
 - `docker compose up -d --force-recreate <service>` recreates the container and
   picks up environment and mounted config changes.
-- Changing `config/gomodel/config.yaml` provider contents requires at least a
-  GoModel restart; changing environment or virtual-model sources requires a
-  recreate.
+- Changing `config/gomodel/config.yaml` provider contents, model metadata, or
+  local route aliases requires recreating `gomodel`. Changing environment or
+  virtual-model sources requires a recreate.
+- Changing `BASALT_MAX_CONTEXT`, `BASALT_MAX_RUNNING`, `BASALT_KV`,
+  `BASALT_MODEL_FILE`, `BASALT_PROMPT_CACHE`, or another `BASALT_*` value
+  requires recreating `basalt`. Changing the Basalt context also requires
+  updating the `context_window` in `config/gomodel/config.yaml` and recreating
+  `gomodel`.
+- Changing `EMBED_CONTEXT`, `EMBED_MODEL_FILE`, `EMBED_API_KEY`, or another
+  `EMBED_*` value requires recreating `qwen-embed`; recreate `gomodel` when
+  `EMBED_BASE_URL`, `EMBED_MODEL_ALIAS`, or `EMBED_API_KEY` changes.
 - Changing `TUNNEL_TOKEN` in `.env.cloudflare` requires recreating
   `cloudflared`; restarting alone does not reload the env file. Changing the
   Cloudflare dashboard route applies through the remote tunnel config without
   a container restart.
+- Changing `config/caddy/Caddyfile` requires recreating `caddy`.
 
 ### 3.1 Environment reference
 
@@ -314,51 +424,52 @@ OPENCODE_API_KEY='sk-example#value'
 | `OPENCODE_GO_BASE_URL` | No | Default `https://opencode.ai/zen/go/v1`. |
 
 The cloud allowlist, names, context limits, and prices live in
-`config/gomodel/config.yaml` (`opencode_go`). Do not set `OPENCODE_GO_MODELS`;
+`config/gomodel/config.yaml` (`opencode-go`). Do not set `OPENCODE_GO_MODELS`;
 an env list replaces the YAML list and drops metadata.
 
-#### Local model switch
+#### Local model names
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `LOCAL_MODEL_ALIAS` | No | One client-facing name for both local engines. Default `qwen3.8-flash-next`. |
-| `LOCAL_ENGINE` | No | `basalt` (default) or `vllm`. Must match the uncommented engine block. |
+| `LOCAL_MODEL_ALIAS` | No | One client-facing name for the local chat engine. Default `local-llm`. Both Basalt and the GoModel virtual redirect use it. |
+| `LOCAL_EMBEDDINGS_ALIAS` | No | One client-facing name for local embeddings. Default `local-embeddings`. The GoModel virtual redirect targets `llama-cpp/<EMBED_MODEL_ALIAS>`. |
+| `LOCAL_ASR_ALIAS` | No | One client-facing name for local ASR. Default `local-asr`. The GoModel virtual redirect targets `nemotron-nim/<ASR_MODEL_ALIAS>`. |
 
-#### vLLM
+`LOCAL_ENGINE` is retired; remove it from old `.env` files. There is no local
+engine switch.
 
-| Variable | Required | Meaning |
-|---|---|---|
-| `VLLM_BASE_URL` | For local vLLM | Endpoint including `/v1`. Bundled value: `http://host.docker.internal:8000/v1`. External vLLM: `http://<vllm-host-or-ip>:8000/v1`. |
-| `VLLM_MODEL` | For local vLLM | Canonical Hugging Face repo path, `nvidia/Qwen3.8-Flash-Next-FP4-Local`. Keep upstream casing; this is not the API model ID. |
-| `VLLM_MODELS_MODE` | No | No longer read. The local list and `chat` mode live in `config/gomodel/config.yaml`. |
-| `VLLM_IMAGE` | No | Bundled vLLM image and downloader image. Default `eugr/spark-vllm-b12x:latest`; pin a digest for reproducibility. |
-| `VLLM_HF_CACHE` | No | Host Hugging Face cache. Default `$HOME/.cache/huggingface`; use an absolute path if set. |
-| `VLLM_UID` / `VLLM_GID` | No | Host UID/GID used by the one-shot downloader to repair cache ownership. Default `1000:1000`. |
-| `VLLM_API_KEY` | No | Set the same value for GoModel and vLLM to require auth. Blank disables auth. Bundled image protects every route except `/health`, `/ping`, `/load`, and `/version`; stock vLLM protects only `/v1`. |
-| `HF_TOKEN` | No | Do not store in `.env`: GoModel receives every variable from that file. Export it in the shell for `vllm-download` only. |
-
-Do not set `VLLM_MODELS`; it would shadow the YAML allowlist and drop metadata.
-
-#### Basalt
+#### Basalt v0.10.0 (Mistral 5 Nano)
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `BASALT_IMAGE` | No | Local image tag. Default `localme/basalt:3bb4f956`; build with `docker compose build basalt`. |
-| `BASALT_CUDA_TAG` | No | CUDA base image tag. Default `13.0.3`. |
-| `BASALT_BUILD_REPO` / `BASALT_BUILD_COMMIT` | No | Fork URL and full commit SHA. Defaults pin `dingzhao100/basalt-arm-sm121-dgxspark` at `3bb4f956ae0752f4d0c460d922ce24baa9fc018e`. |
-| `BASALT_BUILD_JOBS` | No | Compile jobs. Default `4`, safe beside a resident engine; raise only after stopping the active engine. |
+| `BASALT_IMAGE` | No | Local image tag. Default `localme/basalt:0.10.0`; build with `docker compose build basalt`. |
+| `BASALT_CUDA_TAG` | No | CUDA runtime base tag. Default `13.0.2` (`nvidia/cuda:13.0.2-runtime-ubuntu24.04`). |
+| `BASALT_VERSION` | No | Official Basalt release version. Default `0.10.0`. |
+| `BASALT_COMMIT` | No | Release commit recorded in the image label. Default `a4cfc94f798402d9895a55a68fdd3fafcc6ec429`. |
+| `BASALT_ARCHIVE_SHA256` | No | SHA-256 of `basalt-v0.10.0-linux-arm64.tar.gz`. Default `990e5b1fca0d971cc3c59ab9aca50104a191e9641bcc100cc43fb10123e541f7`. |
 | `BASALT_MODEL_HOST_DIR` | No | Host directory containing the `.basalt` pack. Default `$HOME/models/basalt`; mounted read-only at `/models`. |
-| `BASALT_MODEL_FILE` | No | Pack file name. Default `Qwen3.8-FN-NVFP4-DQ6_K.basalt`. |
-| `BASALT_MAX_CONTEXT` | No | Context per slot. Default `262144`; each slot gets full context. |
-| `BASALT_PARALLEL` | No | Concurrent slots, 2..8. Default and minimum `2`; entrypoint refuses `1`. |
-| `BASALT_KV` | No | `int8` default or `q4_0` fallback. `k8v4` and `nvfp4` are invalid with this pin. |
-| `BASALT_API_KEY` | Yes for Basalt | Internal credential shared by GoModel and Basalt. Blank makes GoModel skip the provider declaration. Generate with `openssl rand -hex 32`. |
+| `BASALT_MODEL_FILE` | No | Pack file name. Default `Mistral-5-Nano-Preview-MXFP4.basalt`. Must be a plain file name, not a path. |
+| `BASALT_MODEL_ALIAS` | No | Served model ID. Defaults to `LOCAL_MODEL_ALIAS` (`local-llm`). Keep both identical. |
+| `BASALT_MAX_CONTEXT` | No | Context per slot. Default `393216` (384K). Fallback `262144` (256K) only if 384K is not viable. |
+| `BASALT_MAX_RUNNING` | No | Concurrent running requests, `1..64`. Default `2`. |
+| `BASALT_KV` | No | KV storage: `fp8` (default) or `int8` for Mistral 5 Nano. |
+| `BASALT_KV_POOL` | No | Must be `on`. Basalt v0.10.0 refuses `N`/`full` for Mistral 5; `--kv-pool on` grows the single full-context pool as needed. |
+| `BASALT_VISION` | No | Must be `dynamic`; Mistral 5 Nano supports images only and refuses other vision modes. |
+| `BASALT_MEDIA_CACHE` | No | `true` (default) enables the in-memory image embedding cache for dynamic vision. |
+| `BASALT_PROMPT_CACHE` | No | Conversation prompt checkpoints to keep. Default `6`. |
+| `BASALT_CHECKPOINT_POOL_MIB` | No | Shared page-locked checkpoint pool. Default `4096` MiB. |
+| `BASALT_CONVERSATION_CACHE_MIB` | No | RAM conversation cache. Default `0` (off). |
+| `BASALT_CONVERSATION_CACHE_DISK_MIB` | No | Disk conversation cache. Default `0` (off). |
+| `BASALT_VRAM_RESERVE_MIB` | No | Reserved VRAM left outside the engine; default `12288` MiB. |
+| `BASALT_RAM_RESERVE_MIB` | No | Reserved RAM left outside the engine; default `4096` MiB. |
+| `BASALT_API_KEY` | Yes for Basalt | Internal credential shared by GoModel and Basalt, and used by the Basalt dashboard. Generate with `openssl rand -hex 32`. Blank makes GoModel skip the provider declaration. |
 | `BASALT_BASE_URL` | No | GoModel-to-Basalt endpoint. Default `http://basalt:8080/v1`; keep `/v1`. |
-| `BASALT_UMA_CAP_GIB` | No | Optional cap on the fork's MemAvailable expert-cache sizing. Leave unset to use all available memory. |
-| `BASALT_UMA_CF` | Never set | Hardcoded `1` in Compose. Never set `0`; the entrypoint refuses it and the MemAvailable patch is required on the GB10. |
 
-Do not set `BASALT_MODELS`; it would shadow the YAML allowlist and drop
-metadata.
+Legacy fork variables are rejected by the entrypoint and must be removed:
+`BASALT_PARALLEL`, `BASALT_SLOT_FULL_CONTEXT`, `BASALT_UMA_CF`,
+`BASALT_UMA_CAP_GIB`, `BASALT_KV_RESIDENT`, `BASALT_BUILD_REPO`,
+`BASALT_BUILD_COMMIT`, and `BASALT_BUILD_JOBS`. There is no `BASALT_UMA_CF=1`
+requirement in v0.10.0, and `BASALT_KV=q4_0` is not valid for Mistral 5.
 
 #### Local embeddings
 
@@ -369,14 +480,41 @@ metadata.
 | `EMBED_BUILD_JOBS` | No | Compile jobs. Default `4`, safe beside resident Basalt; raise only after stopping the active engine. |
 | `EMBED_MODEL_HOST_DIR` | No | Host directory containing the GGUF. Default `$HOME/models/embedding`; mounted read-only at `/models`. |
 | `EMBED_MODEL_FILE` | No | GGUF file. Default `Qwen3-Embedding-4B-Q5_K_M.gguf`. Q4_K_M is the lower-memory fallback; Q8_0 is higher quality. |
-| `EMBED_MODEL_ALIAS` | No | Served model ID at llama.cpp and through GoModel (`local_embed/<id>`). Default `qwen3-embedding-4b`. |
+| `EMBED_MODEL_ALIAS` | No | Served model ID at llama.cpp and provider-qualified GoModel ID (`llama-cpp/<id>`). Default `qwen3-embedding-4b`. Clients use the separate `local-embeddings` virtual alias. |
 | `EMBED_API_KEY` | Yes | Internal credential shared by GoModel and `qwen-embed`. Generate with `openssl rand -hex 32`. Blank prevents startup. |
 | `EMBED_BASE_URL` | No | GoModel-to-embedding endpoint. Default `http://qwen-embed:8080/v1`; keep `/v1`. |
 | `EMBED_CONTEXT` | No | Server context. Default `32768`, must equal the YAML `context_window`. |
 | `EMBED_UBATCH` | No | Physical batch. Default `8192`; must be `1..EMBED_CONTEXT`. |
 | `EMBED_PARALLEL` | No | Request slots. Entrypoint fixes it at `1`. |
-| `EMBED_GPU_LAYERS` | No | Layers to offload. Default `99` (all). Set `0` for CPU-only fallback with vLLM. |
+| `EMBED_GPU_LAYERS` | No | Layers to offload. Default `99` (all). Set `0` for CPU-only fallback if memory is tight. |
 | `EMBED_POOLING` | No | Pooling mode. Default `last`, required by Qwen3-Embedding. |
+
+#### Local ASR (NVIDIA Nemotron 3.5 ASR Streaming NIM)
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `NGC_API_KEY` | Yes (in `.env.ngc`) | NVIDIA NGC key for pulling and running the Speech NIM. Requires an NVAIE license. Stored only in `.env.ngc` (mode `600`), never in `.env`. |
+| `NIM_IMAGE` | No | NIM image tag. Default `nvcr.io/nim/nvidia/nemotron-asr-streaming:1.5` (arm64). |
+| `NIM_TAGS_SELECTOR` | No | Profile selector. Default `name=nemotron-asr-streaming,type=multi,batch_size=32` (INT8 TensorRT on GB10, ~9 GiB total). |
+| `ASR_BRIDGE_IMAGE` | No | Local bridge image tag. Default `localme/asr-bridge:nim-1.5`; build with `docker compose build asr-bridge`. |
+| `ASR_MODEL_ALIAS` | No | Model ID served by the bridge and its provider-qualified GoModel ID (`nemotron-nim/<ASR_MODEL_ALIAS>`). Default `nemotron-3.5-asr-streaming-0.6b`. |
+| `ASR_BRIDGE_API_KEY` | Yes | Internal credential shared by GoModel and `asr-bridge`. Generate with `openssl rand -hex 32`. |
+| `ASR_BRIDGE_BASE_URL` | No | GoModel-to-bridge endpoint. Default `http://asr-bridge:8000/v1`. |
+| `RIVA_URI` | No | Bridge-to-NIM gRPC endpoint. Default `nemotron-nim:50051`. |
+
+#### Local TTS (Qwen3-TTS 0.6B CustomVoice)
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `TTS_BRIDGE_IMAGE` | No | Local image tag. Default `localme/tts-bridge:qwen3-tts-0.6b`; build with `docker compose build tts-bridge`. |
+| `TTS_MODEL_HOST_DIR` | No | Host directory containing the checkpoint subdirectory. Default `$HOME/models/tts`; mounted read-only at `/models`. |
+| `TTS_MODEL_DIR` | No | Checkpoint subdirectory name under `/models`. Default `Qwen3-TTS-12Hz-0.6B-CustomVoice`. |
+| `LOCAL_TTS_ALIAS` | No | One client-facing name for local TTS. Default `local-tts`. GoModel redirects it to `qwen3-tts/<TTS_MODEL_ALIAS>`. |
+| `TTS_MODEL_ALIAS` | No | Model ID served by the bridge and its provider-qualified GoModel ID (`qwen3-tts/<id>`). Default `qwen3-tts-0.6b-customvoice`. |
+| `TTS_BRIDGE_API_KEY` | Yes | Internal credential shared by GoModel and `tts-bridge`. Generate with `openssl rand -hex 32`. |
+| `TTS_BRIDGE_BASE_URL` | No | GoModel-to-bridge endpoint. Default `http://tts-bridge:8000/v1`. |
+| `TTS_DEFAULT_VOICE` | No | Default built-in speaker. Default `vivian` (bright young female; `serena` is the other young female, `ryan`/`aiden` are English-native male). GoModel injects `voice: "alloy"` when omitted; the bridge maps `alloy` to `TTS_DEFAULT_VOICE`. |
+| `TTS_DEFAULT_LANGUAGE` | No | Default language. Default `Auto`; accepts one of the 10 supported languages. |
 
 #### GoModel, Caddy, and runtime
 
@@ -387,9 +525,14 @@ metadata.
 | `CADDY_BIND_ADDR` | No | Host interface for port `80`. Default `0.0.0.0`; set a LAN IP for defense in depth. |
 | `CADDY_HTTP_PORT` | No | Host port for the edge. Default `80`. |
 | `CADDY_ALLOWED_NETWORKS` | No | Space-separated CIDRs Caddy accepts. Default loopback, Docker bridge, RFC1918, and IPv6 private/link-local. Add `100.64.0.0/10` for CGNAT tunnels. |
-| `CADDY_VLLM_UPSTREAM` | No | vLLM upstream for `/vllm/*`. Default `host.docker.internal:8000`. |
+| `CADDY_VLLM_UPSTREAM` | No | External operations-only upstream for `/vllm/*`. Default `host.docker.internal:8000`. There is no bundled vLLM service. |
 | `LOG_FORMAT` | No | `text` (default) or `json`. |
 | `TZ` | No | Container timezone. Default `UTC`. |
+
+No `VLLM_BASE_URL`, `VLLM_MODEL`, `VLLM_API_KEY`, `VLLM_IMAGE`, `VLLM_HF_CACHE`,
+`VLLM_UID`, `VLLM_GID`, `VLLM_MODELS`, `VLLM_MODELS_MODE`, or
+`VLLM_BUILD_*` variables are used. Remove stale ones from `.env`. `HF_TOKEN` is
+not stored in `.env` because GoModel receives every variable from that file.
 
 #### Cloudflare Tunnel
 
@@ -425,17 +568,48 @@ Provider prefixes select the upstream:
 
 | ID | Provider | Mode |
 |---|---|---|
-| `opencode_go/<model-id>` | OpenCode Go chat | chat |
-| `opencode_embed/<model-id>` | OpenCode Go embeddings | embedding |
-| `local_embed/qwen3-embedding-4b` | Local llama.cpp | embedding |
-| `basalt/qwen3.8-flash-next` | Basalt | chat |
-| `vllm/qwen3.8-flash-next` | vLLM | chat |
-| `qwen3.8-flash-next` | Virtual redirect to `LOCAL_ENGINE` | chat |
+| `opencode-go/<model-id>` | OpenCode Go chat | chat |
+| `opencode-embed/<model-id>` | OpenCode Go embeddings | embedding |
+| `llama-cpp/qwen3-embedding-4b` | Local llama.cpp | embedding |
+| `local-embeddings` | Virtual redirect to `llama-cpp/qwen3-embedding-4b` | embedding |
+| `basalt/local-llm` | Basalt (Mistral 5 Nano) | chat, vision |
+| `local-llm` | Virtual redirect to `basalt/local-llm` | chat, vision |
+| `nemotron-nim/nemotron-3.5-asr-streaming-0.6b` | Nemotron ASR NIM via `asr-bridge` | audio_transcription |
+| `local-asr` | Virtual redirect to `nemotron-nim/nemotron-3.5-asr-streaming-0.6b` | audio_transcription |
+| `qwen3-tts/qwen3-tts-0.6b-customvoice` | Qwen3-TTS 0.6B CustomVoice via `tts-bridge` | audio_speech |
+| `local-tts` | Virtual redirect to `qwen3-tts/qwen3-tts-0.6b-customvoice` | audio_speech |
 
-The unqualified name is the client-facing local ID. GoModel returns both
-provider-qualified engine IDs and the exact virtual alias. The virtual model has
-a `1800` second timeout and a `600` second response-header timeout so long
-agent/tool calls are not cut short.
+The unqualified `local-llm`, `local-embeddings`, `local-asr`, and `local-tts`
+names are the client-facing local IDs. GoModel returns both the provider-qualified
+`basalt/local-llm`, `llama-cpp/qwen3-embedding-4b`,
+`nemotron-nim/nemotron-3.5-asr-streaming-0.6b`, and
+`qwen3-tts/qwen3-tts-0.6b-customvoice` and the exact virtual aliases `local-llm`,
+`local-embeddings`, `local-asr`, and `local-tts`. The chat virtual model has an
+`1800` second timeout and a `600` second response-header timeout so long
+agent/tool calls are not cut short. The embedding, ASR, and TTS virtual models
+each have a `600` second timeout and a `600` second response-header timeout. There
+is no `local_embed/...`, `audiocpp/...`, or `vllm/...` catalog entry.
+
+Basalt provider metadata in `config/gomodel/config.yaml`:
+
+- `display_name: "Mistral 5 Nano (Basalt)"`
+- `modes: [chat]`
+- `context_window: 393216`
+- `capabilities`: `vision`, `function_calling`, `structured_output`,
+  `reasoning`, `prompt_caching` all `true`.
+
+Nemotron ASR provider metadata in `config/gomodel/config.yaml`:
+
+- `display_name: "Nemotron 3.5 ASR Streaming 0.6B (NIM)"`
+- `family: nemotron_asr`
+- `modes: [audio_transcription]`
+- `capabilities`: `streaming: true`.
+
+Qwen3-TTS provider metadata in `config/gomodel/config.yaml`:
+
+- `display_name: "Qwen3-TTS 0.6B CustomVoice"`
+- `family: qwen3_tts`
+- `modes: [audio_speech]`.
 
 Allowlist behavior:
 
@@ -444,19 +618,18 @@ Allowlist behavior:
 - Any other request returns HTTP `404` with `code: model_not_found`.
 - A managed key's `allowed_models` intersects with the provider catalog, so a
   key can see only a subset.
-- The master key sees the full catalog, including both embedding models.
+- The master key sees the full catalog, including both embedding models and
+  the local ASR model.
 - An environment `<PROVIDER>_MODELS` list replaces the YAML list and drops its
   metadata, so do not set one unless intentionally replacing the whole catalog.
 
 Resilience behavior:
 
-- Both local engines use `max_retries: 0`. A stopped engine should fail fast,
-  not retry into the same outage.
-- The circuit breaker is disabled for both local providers. A breaker left open
-  by the engine just stopped must not block the engine just started.
-- Basalt retries only `429`, `502`, `503`, and `504` if retries were enabled;
-  `400` is deliberately absent so a malformed tool call is never replayed.
-- GoModel's Anthropic `/gomodel/v1/messages` route translates into the selected
+- Basalt, `llama-cpp`, and `nemotron-nim` use `max_retries: 0` and a disabled
+  circuit breaker.
+  A stopped engine should fail fast, not retry into the same outage; a breaker
+  left open by a restart must not block the next engine start.
+- `/v1/messages` (Anthropic-compatible) translates into the selected
   OpenAI-compatible provider. It is not another upstream provider.
 
 Current cloud chat allowlist:
@@ -465,12 +638,12 @@ Current cloud chat allowlist:
 `mimo-v2.6-flash`, `mimo-v2.6-pro`, `muse-ember-1.1-free`, `qwen3.8-flash`,
 `subq-savant-1.4-free`, `qwen4-max`, `qwen3.8-max`.
 
-Cloud embedding: `opencode_embed/qwen3-embedding-8b`.
+Cloud embedding: `opencode-embed/qwen3-embedding-8b`.
 
-Local catalog: `local_embed/qwen3-embedding-4b`,
-`basalt/qwen3.8-flash-next`, `vllm/qwen3.8-flash-next`, and the exact
-`qwen3.8-flash-next` virtual alias. Engine entries remain listed while the
-engine is stopped; requests fail rather than fail over.
+Local catalog: `llama-cpp/qwen3-embedding-4b`, `basalt/local-llm`,
+`nemotron-nim/nemotron-3.5-asr-streaming-0.6b`,
+`qwen3-tts/qwen3-tts-0.6b-customvoice`, and the exact `local-embeddings`,
+`local-llm`, `local-asr`, and `local-tts` virtual aliases.
 
 ### Cloud pricing
 
@@ -507,58 +680,85 @@ error; keep the list to models that actually respond.
 
 ## 5. Basalt engine
 
-Basalt is the default local engine for the shared `qwen3.8-flash-next` model.
-It publishes no host port; GoModel reaches it at `basalt:8080/v1`.
+Basalt v0.10.0 (`a4cfc94f798402d9895a55a68fdd3fafcc6ec429`, released
+2026-12-19) is the only bundled local engine. It serves **Mistral 5 Nano** from
+the `Mistral-5-Nano-Preview-MXFP4.basalt` pack. It publishes no host port;
+GoModel reaches it at `basalt:8080/v1`.
 
-### Why this pin
+### Why this pin and wrapper
 
-The image builds `dingzhao100/basalt-arm-sm121-dgxspark` at the full commit
-`3bb4f956ae0752f4d0c460d922ce24baa9fc018e`, a short fork branch based on
-upstream `63cb68a` (just after v0.4.1). The fork adds:
+Upstream publishes a prebuilt Arm64 release archive for `sm_121`, but no
+container image. The official archive is `basalt-v0.10.0-linux-arm64.tar.gz`:
 
-- Arm64 NEON CPU kernels and compute capability `sm_121` for the GB10.
-- The Linux UMA fix that sizes the expert cache from `MemAvailable` instead of
-  the misleading `cudaMemGetInfo` reading on integrated Blackwell.
-- The `--parallel`, `--slot-full-context`, and `--kv int8|q4_0` behavior this
-  runbook depends on.
+- Size: `100,219,145` bytes.
+- SHA-256: `990e5b1fca0d971cc3c59ab9aca50104a191e9641bcc100cc43fb10123e541f7`.
+- Built for `sm_121` with CUDA `13.0.2`; minimum NVIDIA driver `580.95.05`.
 
-The image builds only the `qwen4exp` model for `sm_121` on CUDA `13.0.3`. The
-Dockerfile fetches the commit by SHA and fails the build if `HEAD` does not
-match, so a moved branch cannot silently change the engine.
+This replaces the legacy `dingzhao100/basalt-arm-sm121-dgxspark` fork pin
+(`3bb4f956`) and its Qwen 3.8 Flash Next setup. Upstream v0.10.0 has the flags
+and packaging this stack needs, so the wrapper image compiles nothing:
+
+- `nvidia/cuda:13.0.2-runtime-ubuntu24.04` supplies cuBLAS 13, glibc 2.38,
+  and the driver-library path inherited from the base image.
+- The archive (which contains `bin/`, `data/`, `serve/`, `tools/`, `docs/`,
+  `pyproject.toml`, `uv.lock`, `LICENSE`, `THIRD_PARTY_LICENSES`) is extracted
+  to `/opt/basalt`.
+- `uv 0.12.19` (aarch64 SHA-256
+  `0804e9b164c64b6914182d5920c08551958a095986f10a3731056df701126436`) builds
+  `/opt/basalt/.venv` from the archive's `uv.lock` using Ubuntu 24.04's
+  system Python 3.12 (`>=3.12,<3.15`) with `uv sync --locked --inexact
+  --project /opt/basalt`.
+- Python bytecode is precompiled. The runtime omits FFmpeg because Mistral 5
+  Nano accepts images only, not video.
+- The image runs as uid/gid `1000` (`basalt`), keeps `/opt/basalt` root-owned
+  and read-only, sets `HOME=/data`, and exposes `/data` (named volume
+  `basalt_data`) and `/models` (read-only host mount).
+- `basalt` (`bin/basalt`) is an ELF launcher that finds `.venv/bin/python` in
+  its source tree and runs `serve/`; `basalt doctor` verifies the NVIDIA driver,
+  Blackwell GPU, cuBLAS, Python environment against `uv.lock`, model files, and
+  the server port. The image sets `PATH=/opt/basalt/bin:$PATH` and
+  `WORKDIR /opt/basalt`.
 
 ### Build
 
-Set the internal credential first; without it GoModel skips the Basalt provider
-even after the engine starts:
-
-```bash
-printf '\nBASALT_API_KEY=%s\n' "$(openssl rand -hex 32)" >> .env
-chmod 600 .env
-```
-
-Then build. The build needs no GPU and no model file:
+The build needs no GPU and no model file. The first build downloads the pinned
+GitHub release archive, `uv`, and the Python wheels:
 
 ```bash
 docker compose build basalt
 ```
 
-The first build is the slow part; later builds reuse the layer cache. Pin the
-image tag in `BASALT_IMAGE`. The build accepts `BASALT_CUDA_TAG`,
-`BASALT_BUILD_REPO`, `BASALT_BUILD_COMMIT`, and `BASALT_BUILD_JOBS`, but the
-defaults are the reviewed pin. The default `BASALT_BUILD_JOBS=4` is deliberate:
-nvcc processes are memory-hungry and the host has only about 12-15 GiB free
-with a local engine up. Raise it only after stopping the active engine.
+`docker/basalt/Dockerfile` uses `ADD --checksum=sha256:...` for both downloads
+and re-verifies with `sha256sum` in a `RUN`. Build arguments in Compose default
+to the reviewed pins (`BASALT_VERSION`, `BASALT_COMMIT`,
+`BASALT_ARCHIVE_SHA256`, `BASALT_CUDA_TAG`). Override only when deliberately
+moving versions. Verify the result:
+
+```bash
+docker run --rm --entrypoint basalt localme/basalt:0.10.0 --version
+```
+
+After the model file is present, run the doctor preflight (it checks the
+groups, cuBLAS, environment, model file, and port):
+
+```bash
+docker compose run --rm --entrypoint basalt basalt \
+  doctor /models/Mistral-5-Nano-Preview-MXFP4.basalt
+```
 
 ### Download the model pack
 
-The pack is `Qwen3.8-FN-NVFP4-DQ6_K.basalt`, `131,681,979,197` bytes
-(~122.6 GiB), in `.basalt` format v2. Download only that one file, not the rest
-of the repository (about 1.2 TiB of current packs, 2.57 TiB including history):
+The pack is `Mistral-5-Nano-Preview-MXFP4.basalt`, `59,214,119,810` bytes
+(~55.15 GiB), SHA-256
+`a4112e8130f4ac34979a4e3b41ef93327786e5cb85a8ccc64d8a25a653fcc200`, from
+`jesdga/Mistral-5-Nano-Basalt` (source model
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` revision
+`9cd610c3f4de49ebdaed5ca745acee74757713d6`). Download only that one file:
 
 ```bash
 mkdir -p "$HOME/models/basalt"
-hf download jesdga/Qwen3.8-Flash-Next-Basalt \
-  Qwen3.8-FN-NVFP4-DQ6_K.basalt \
+hf download jesdga/Mistral-5-Nano-Basalt \
+  Mistral-5-Nano-Preview-MXFP4.basalt \
   --local-dir "$HOME/models/basalt"
 ```
 
@@ -570,288 +770,157 @@ writable volume.
 
 | Setting | Default | Why |
 |---|---|---|
-| `--max-context` | `262144` | Matches the model's usable long-context window. |
-| `--slot-full-context` | on | Each of the two slots gets the whole context, not half. |
-| `--parallel` | `2` | Two real slots for agent streams. The entrypoint refuses 1; the fork reports intermittent tool-call `400`s at 4. |
-| `--kv` | `int8` | Lossless-enough default at this context. `q4_0` is the only fallback. |
-| Speculation | engine default | The pack's MTP drafter stays on with lossless 1-8 token verification. No lossy flags are set. |
+| `--max-context` | `393216` | Approved 384K context target. |
+| `--max-running` | `2` | Two concurrent request slots; the rest queue as the pool has room. |
+| `--kv` | `fp8` | Mistral 5 compressed-attention default; `int8` is the alternative. |
+| `--kv-pool` | `on` | v0.10.0 refuses `N`/`full` for Mistral 5: the pool holds one conversation of the context and the slots' state; no floor. |
+| `--vision` | `dynamic` | Mistral 5 Nano supports images only, and `dynamic` encodes inside the engine. `cpu`/GPU sidecar modes are refused for this model. |
+| `--media-cache` | on | Reuses in-memory image embeddings with dynamic vision. |
+| `--prompt-cache` | `6` | Keeps six prompt checkpoints per conversation for prefix reuse. |
+| `--checkpoint-pool-mib` | `4096` | Shared page-locked checkpoint pool. |
+| `--conversation-cache-mib` | `0` | Conversation parking in RAM stays off. |
+| `--conversation-cache-disk-mib` | `0` | Conversation parking on disk stays off. |
+| `--vram-reserve-mib` | `12288` | Approved headroom for other services/host on unified memory. |
+| `--ram-reserve-mib` | `4096` | Approved host RAM headroom. |
+| `--health-loading` | `503` | `/health` answers 503 while loading and 200 with `loaded: true` when ready. |
+| `--spec` | omitted | Keeps the pack's default MTP drafter (`--spec 4`); lossless verification. No lossy routing flags. |
+| `--host` / `--port` | `0.0.0.0` / `8080` | Internal Compose-network listener; no host port is published. |
+| `--api-key` | `BASALT_API_KEY` | Internal key required by GoModel and the dashboard; blank leaves `/v1` unprotected. |
 
-Do **not** add `--relaxed-drafting`, `--route-prior`, or `--route-tail-skip`
-to the default command: they trade accuracy for speed. `BASALT_KV=k8v4` is
-also excluded because this fork lacks shared-window attention across parallel
-slots, and `nvfp4` does not exist in this pin. Use `q4_0` only when two full
-int8 slots squeeze the expert cache.
-
-At `--parallel 2 --slot-full-context --max-context 262144`, two int8 slots hold
-524,288 cells. If both fill, KV growth takes memory from the expert cache; the
-engine may start moving experts to the SSD. In that case, stop the stack, set
-`BASALT_KV=q4_0`, and switch back to Basalt. Do not lower `--parallel` below 2.
+`--prompt-cache` plus `--checkpoint-pool-mib` is the prefix/prompt caching
+mechanism. There is no separate `--enable-prefix-caching`; `--prompt-cache-every`
+belongs to Flash-Next, not Mistral 5. `--relaxed-drafting`, `--route-prior`,
+`--route-tail-skip`, `--parallel`, `--slot-full-context`, and the old UMA flags
+must not be added. The entrypoint rejects the legacy environment variables named
+in [3.1 Environment reference](#31-environment-reference).
 
 ### Memory behavior and fallback
 
-Basalt's start log should show `loaded 68.4GiB` and
-`experts live in VRAM 63.3 GiB (100%)`. The engine sizes the cache from the
-host's `MemAvailable` because the fork's UMA patch is active
-(`BASALT_UMA_CF=1`). The entrypoint refuses `BASALT_UMA_CF=0`; never work around
-it.
+Mistral 5 Nano has 8 SDSA layers plus MTP, at `6,436` bytes per position. At
+393,216 positions the KV cells are about `2.36 GiB`; at 262,144 positions about
+`1.57 GiB`. With `--max-running 2`, the slots share one full-context KV pool
+plus slot state; they do **not** each hold a separate full 384K context.
 
-Before starting Basalt, check for at least 75 GiB of `MemAvailable` (95 GiB
-before vLLM). If the floor is not reached:
+The 2026-12-22 live validation measured:
 
-- Confirm vLLM stopped: `docker ps --filter name=localme-vllm`.
-- Check `docker stats --no-stream` for Docling or another GPU workload.
-- Check `nvidia-smi` and `free -h`.
-- Do not start Basalt while vLLM is still resident.
+- Basalt/Mistral 5 Nano: `55,840,930,684` bytes loaded, `46.22 GiB` MXFP4
+  experts (512 of 512 experts per layer on the main card, `0.00 GiB` in RAM or
+  file), 2 slots, a `2863 MiB` KV pool, and `61,792 MiB` VRAM free after load.
+- Process view: `nvidia-smi` reported about `52.7 GiB` for `basalt` and
+  `8,008 MiB` for `qwen-embed`; `free -h` showed about `70 GiB` used and
+  `50 GiB` available with all six services up and Docling idle.
 
-Docling Serve shares the GPU. It is lazy by default
-(`DOCLING_LOAD_MODELS_AT_BOOT=false`), so an idle Docling should not block the
-switch; a conversion running during the switch can. Let it finish, or lower
-`DOCLING_NUM_WORKERS` to `1`.
+The conservative planning budget remains:
 
-### Switching engines
+- Basalt/Mistral 5 Nano: ~79-80 GiB.
+- Whole stack including local embeddings and Docling: ~92-94 GiB.
+- Headroom on the 121 GiB GB10: ~28-32 GiB for the OS, Docling under load, and
+  a future local ASR model (~8-12 GiB budget).
 
-Basalt is active by default. Switching is manual because both engines need most
-of the GB10's unified memory and must never run together. The `vllm` service is
-kept in a commented block in `docker-compose.yml`; the `basalt` service is
-active. The block is marked with a banner and every line starts with `# `.
+The approved reserves are `BASALT_VRAM_RESERVE_MIB=12288` and
+`BASALT_RAM_RESERVE_MIB=4096`. Before starting Basalt, check for roughly 85 GiB
+`MemAvailable` (`free -h`). If it is below the floor:
 
-To switch from Basalt to vLLM:
+- Confirm no old engine, extra GPU workload, or container is still resident.
+- Check `docker stats --no-stream` and `nvidia-smi`.
+- Do not start Basalt beside another generation engine.
 
-1. Stop the stack and remove the old engine container:
+On a cold boot, start Basalt first, wait for health, then start the remaining
+services. If 384K is not viable on the host, stop the stack, set
+`BASALT_MAX_CONTEXT=262144`, update `context_window` in
+`config/gomodel/config.yaml` to `262144`, recreate `basalt` and `gomodel`, and
+restart. The 256K fallback saves about 0.8 GiB of KV cells; it does not give two
+simultaneous full 256K conversations. Do not change `--kv-pool` away from `on`.
 
-   ```bash
-   docker compose down --remove-orphans
-   ```
+### Loading and health
 
-   Wait a few seconds for unified memory to be released. `free -h` should show
-   roughly 95 GiB of `MemAvailable` before vLLM starts.
-
-   The embedding service normally uses the GPU, and vLLM's
-   `--gpu-memory-utilization 0.8` may leave no room for it. If embeddings are
-   needed while vLLM is active, set `EMBED_GPU_LAYERS=0` in `.env` first
-   (CPU-only). If not needed, omit `qwen-embed` from the start command. Do not
-   run both `qwen-embed` and vLLM in GPU mode on this host. When switching back
-   to Basalt, restore `EMBED_GPU_LAYERS=99` and recreate `qwen-embed`.
-
-2. In `docker-compose.yml`, comment out the whole `basalt:` service and
-   uncomment the whole `vllm:` block (remove the leading `# ` from each line).
-
-3. In `.env`, set `LOCAL_ENGINE=vllm`.
-
-4. Start the stack and wait for health:
-
-   ```bash
-   docker compose up -d --wait --wait-timeout 3600
-   ```
-
-5. Confirm only vLLM is running:
-
-   ```bash
-   docker compose ps
-   docker ps --filter name=localme-basalt
-   ```
-
-To switch back to Basalt, set `LOCAL_ENGINE=basalt`, comment out the `vllm`
-block, uncomment `basalt`, and repeat steps 1 and 4 with
-`--wait-timeout 1800`.
-
-There is no automatic failover. If the active engine is stopped, requests to
-`qwen3.8-flash-next` fail with the provider error; start the engine or switch
-back. GoModel is recreated by `docker compose up -d` when `LOCAL_ENGINE`
-changes, so no separate restart is needed.
-
-Before starting either engine, confirm the other container is gone:
-
-```bash
-docker ps --filter name=localme-vllm
-docker ps --filter name=localme-basalt
-free -h
-```
-
-### Verify the load
-
-Watch the first boot:
+`basalt serve` runs the `basalt doctor` checks first and stops with their error
+lines if one fails. Watch the first boot:
 
 ```bash
 docker compose logs -f basalt
 ```
 
-The expected load lines on the GB10 are:
-
-```text
-loaded   68.4GiB ...
-experts live in VRAM 63.3 GiB (100%) ... file (SSD) 0.0 GiB (0%)
-```
-
-All 24,576 experts must be resident: `100%` in VRAM and `0.0 GiB (0%)` from the
-SSD. If experts are on the SSD, the UMA sizing is wrong or memory was not
-released; see [Troubleshooting](#13-troubleshooting).
-
-Health and routing:
+Expected at load: the engine reports the model loaded and all routed experts
+resident in UMA, with zero expert spill, KV pool, or slot scratch failure.
+Confirm the health response and Compose health status:
 
 ```bash
 docker inspect --format '{{.State.Health.Status}}' localme-basalt
-
-docker exec localme-basalt python3 -c \
+docker compose exec -T basalt python3 -c \
   "import json, urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8080/health')))"
-
-set -a; . ./.env; set +a
-curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
-  http://127.0.0.1/gomodel/v1/models | jq -r '.data[].id' \
-  | grep -E '^(basalt/|vllm/|qwen3\.8-flash-next$)'
 ```
 
-Expected: health is `healthy`; the JSON says `"status": "ok"` and
-`"loaded": true`; the model list contains `basalt/qwen3.8-flash-next`,
-`vllm/qwen3.8-flash-next`, and the unqualified `qwen3.8-flash-next` virtual
-model.
+With `--health-loading 503`, a loading server answers `503` with
+`status: "loading"` and progress; once ready it answers `200` with
+`"status": "ok"`, `"loaded": true`, and `"service": "basalt"`. Compose's
+healthcheck requires `status == ok` and `loaded is True`.
 
-Chat and tool calls go through the normal GoModel surface:
+Protected status for verification (requires the internal key; no host port):
 
 ```bash
-set -a; . ./.env; set +a
-curl -fsS http://127.0.0.1/v1/chat/completions \
-  -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "qwen3.8-flash-next",
-    "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
-    "max_tokens": 512
-  }' | jq
+docker compose exec -T basalt python3 -c \
+  "import json, os, urllib.request; k=os.environ['BASALT_API_KEY']; r=urllib.request.Request('http://127.0.0.1:8080/v1/status', headers={'Authorization': 'Bearer '+k}); print(json.load(urllib.request.urlopen(r)))"
 ```
 
-Give the model room to think: it is a reasoning model and emits
-`reasoning_content` before `content`. With a 16-token budget the answer is
-spent on reasoning and `content` comes back empty with
-`finish_reason: "length"`.
+`/props` and `/v1/status` expose the served context and pool details;
+`/slots` exposes slot usage. They are read-only and proxied through Caddy only
+under `/basalt/...` with the Basalt key (except `/basalt/health`).
 
-The Anthropic-compatible route uses the same alias; no Basalt-specific client
-configuration is needed:
+### Migration from the legacy fork
 
-```bash
-curl -fsS http://127.0.0.1/gomodel/v1/messages \
-  -H "x-api-key: $GOMODEL_MASTER_KEY" \
-  -H "anthropic-version: 2023-06-01" \
-  -H "content-type: application/json" \
-  -d '{
-    "model": "qwen3.8-flash-next",
-    "max_tokens": 64,
-    "messages": [{"role": "user", "content": "Say hi"}]
-  }' | jq
-```
+The previous stack ran `localme/basalt:3bb4f956` built from the third-party
+`dingzhao100/basalt-arm-sm121-dgxspark` fork serving Qwen 3.8 Flash Next
+(`Qwen3.8-FN-NVFP4-DQ6_K.basalt`). That fork's flags and UMA variables are
+incompatible with v0.10.0 and are rejected by the new entrypoint.
 
-GoModel does not retry either local engine at the provider layer
-(`max_retries: 0`) and runs both with the circuit breaker disabled. The
-single-target redirect sends every request to `LOCAL_ENGINE`; a stopped engine
-returns a fast failure instead of trying the other one. Keeping the breaker off
-also prevents a breaker left open by the engine just stopped from blocking the
-engine just started. The virtual-model timeout is 1,800 seconds with a
-600-second response-header timeout, so long tool-calling agent requests are not
-cut short by the gateway's default.
+Migration order (already applied to the live host, keep for future rebuilds):
 
-### Migration warning
+1. Update `.env`: set `LOCAL_MODEL_ALIAS=local-llm`, add the new `BASALT_*`
+   values, remove legacy fork variables, `LOCAL_ENGINE`, and `VLLM_*`.
+2. Build `localme/basalt:0.10.0` and verify the archive/uv pins and
+   `basalt doctor`.
+3. Stop the old stack (`docker compose down --remove-orphans`), wait for
+   unified memory release, and fix `basalt_data` ownership if needed:
+   `docker run --rm -v localme_basalt_data:/data alpine chown -R 1000:1000 /data`.
+4. Cold-start Basalt alone, verify zero spill and health, then start the rest
+   and run the verification checklist.
+5. Only after validation, remove the old containers/images and the obsolete
+   `Qwen3.8-FN-NVFP4-DQ6_K.basalt` pack to recover disk space.
 
-Do not migrate to upstream Basalt v0.7.3+ yet. Upstream `v0.7.3`
-(`fc721dec25adfb0ea7fb1dcbc2bd05c6508599af`) adds native Arm64/sm_121 work and
-`--kv nvfp4`, but it removes `--parallel` and `--slot-full-context` in favor of
-`--max-running` and `--no-kv-pool`. Open issues
-[#2454](https://github.com/jesdga95/basalt/issues/2454) and
-[#2344](https://github.com/jesdga95/basalt/issues/2344) describe 0.7.3
-regressions under batch load and a large expert-tier OOM, and its MemAvailable
-UMA sizing on the GB10 is not confirmed. The `.basalt` pack is format v2 and
-remains compatible with 0.2.0+, so the model file itself does not need
-reconversion. Re-evaluate only after those issues close and the replacement
-flags are tested on the GB10.
+## 6. External vLLM and `/vllm/*`
 
-## 6. vLLM engine
+The old bundled vLLM service, `vllm-download` profile, `vllm` GoModel
+provider, and Qwen 3.8 vLLM metadata have been removed. There is no
+`vllm/...` model in `/v1/models`, no `VLLM_*` environment in `.env.example` or
+Compose, and no vLLM image built or pulled by this stack.
 
-The `vllm` service is optional and ships as a commented block in
-`docker-compose.yml`. Uncomment it and comment out `basalt` when vLLM is
-wanted; see [Switching engines](#switching-engines). It runs the same stack as
-[`eugr/spark-vllm-docker`](https://github.com/eugr/spark-vllm-docker) in solo
-mode:
-
-- Image: `eugr/spark-vllm-b12x:latest` (pin a digest for reproducibility)
-- Recipe: `recipes/qwen3.8-flash-next-nvfp4-solo.yaml`
-- Model: `nvidia/Qwen3.8-Flash-Next-FP4-Local`
-- Host port: `8000` (host networking)
-- Runtime: `privileged`, `ipc: host`, all GPUs, 1048576 nofile, unlimited
-  memlock
-
-It runs `vllm serve` as the container's foreground process, so Compose owns
-restart, logs, health, and graceful shutdown. The cache mounts reuse the
-existing host caches:
-
-- `~/.cache/huggingface` -> `/root/.cache/huggingface`
-- `~/.cache/vllm`, `~/.cache/flashinfer`, `~/.cache/b12x`
-- `~/.triton`, `~/.tilelang`
-
-The service is started with only the shared name, so clients cannot pin a
-vLLM-specific ID:
-
-```text
---served-model-name "${LOCAL_MODEL_ALIAS:-qwen3.8-flash-next}"
-```
-
-GoModel redirects that name to vLLM when `LOCAL_ENGINE=vllm`. The model is
-loaded once; GoModel reaches vLLM at `http://host.docker.internal:8000/v1`.
-
-Verify it directly on the host, or through Caddy:
-
-```bash
-curl -fsS http://127.0.0.1:8000/health
-curl -fsS http://127.0.0.1:8000/v1/models | jq -r '.data[].id'
-
-curl -fsS http://127.0.0.1/vllm/health
-curl -fsS http://127.0.0.1/vllm/v1/models | jq -r '.data[].id'
-```
-
-Expected:
-
-```text
-qwen3.8-flash-next
-```
-
-GoModel's vLLM allowlist lives in `config/gomodel/config.yaml`, so the model
-stays in the catalog while the engine is stopped. The switch recreates GoModel
-with the new `LOCAL_ENGINE`; no other client change is needed.
-
-### Using an external vLLM
-
-The bundled image is the default for the optional service. To use a vLLM
-running elsewhere:
-
-1. Do not start the bundled service. Start only the gateway and edge:
-   `docker compose up -d gomodel caddy`.
-2. Set `VLLM_BASE_URL` to the external endpoint, for example
-   `http://<vllm-host-or-ip>:8000/v1`, and `CADDY_VLLM_UPSTREAM` to
-   `<vllm-host-or-ip>:8000`.
-3. Make the external server serve the shared `LOCAL_MODEL_ALIAS`
-   (`qwen3.8-flash-next` by default). Pass that name to
-   `--served-model-name`; clients still use it through GoModel.
-4. Make sure the external vLLM listens on `0.0.0.0` (not only `127.0.0.1`)
-   and that its firewall allows the connection from the Spark.
-5. Set `VLLM_API_KEY` to the same value as the external server if it uses
-   `--api-key`.
-6. Ensure only one process owns port `8000` on the Spark.
+Caddy retains `/vllm` and `/vllm/*` as an operations-only escape hatch. It
+strips the prefix and proxies to `CADDY_VLLM_UPSTREAM` (default
+`host.docker.internal:8000`), bypassing GoModel authentication, allowlists, and
+usage tracking. It is never a client path; block it at the Cloudflare edge and
+keep host port `8000` firewalled or on a trusted network if an external server
+is run manually. There is no `vllm-download` helper or host cache mount in
+Compose for it anymore.
 
 ## 7. Local embeddings
 
 The always-on `qwen-embed` service runs llama.cpp's `llama-server` against the
-official `Qwen/Qwen3-Embedding-4B-GGUF` model. It is additive to the active
-generation engine, has no host port, and is reachable inside the Compose
-network at `qwen-embed:8080`, the same pattern as Basalt. The client-facing
-endpoint is the standard `http://<host>/v1/embeddings`; no Caddy change is
-needed. `EMBED_API_KEY` is mandatory and authenticates GoModel to the embedding
-service.
+official `Qwen/Qwen3-Embedding-4B-GGUF` model. It is additive to Basalt, has no
+host port, and is reachable inside the Compose network at `qwen-embed:8080`,
+the same pattern as Basalt. The client-facing endpoint is the standard
+`http://<host>/v1/embeddings`; no Caddy change is needed. `EMBED_API_KEY` is
+mandatory and authenticates GoModel to the embedding service. GoModel declares
+the provider as `llama-cpp`, serving `llama-cpp/qwen3-embedding-4b`, and exposes
+the exact virtual alias `local-embeddings` (default `LOCAL_EMBEDDINGS_ALIAS`).
+There is no automatic failover: if this service stops, embedding requests fail.
 
 ### Why llama.cpp and Q5_K_M
 
 llama.cpp is the best fit for the GB10's unified memory because it does not
 reserve a fixed GPU percentage. It maps the GGUF with `--load-mode mmap`, uses
 one slot, and allocates only the KV cache and compute buffers it needs. Unlike
-vLLM, it does not preallocate `--gpu-memory-utilization` away from Basalt, and
-unlike a PyTorch/TEI server it does not need BF16 weights or a Python runtime.
+a PyTorch/TEI server it does not need BF16 weights or a Python runtime.
 
 The official GGUF sizes are:
 
@@ -862,8 +931,10 @@ The official GGUF sizes are:
 | Q6_K | 3.08 GiB | ~7.9-8.4 GiB | Small quality step |
 | Q8_0 | 3.99 GiB | ~8.8-9.3 GiB | Best quality if memory is not tight |
 
-The served model is `qwen3-embedding-4b` with 2560 output dimensions. The
-server context defaults to `32768`, the model's published 32K maximum. The
+llama.cpp serves the model alias `qwen3-embedding-4b` with 2560 output
+dimensions; GoModel exposes it as `llama-cpp/qwen3-embedding-4b` and
+`local-embeddings`. The server context defaults to `32768`, the model's
+published 32K maximum. The
 physical batch remains `8192`; raising `EMBED_UBATCH` increases compute memory
 without increasing the usable sequence length. Changing `EMBED_CONTEXT` also
 requires updating the provider's `context_window` in
@@ -871,7 +942,7 @@ requires updating the provider's `context_window` in
 
 Observed on the GB10 with the default Q5_K_M file: llama-server uses about
 8,008 MiB of GPU memory, and a 32,001-token request succeeds with 2560 output
-dimensions. Basalt remains resident at about 71,629 MiB.
+dimensions.
 
 ### Query and passage formatting
 
@@ -898,7 +969,7 @@ curl -fsS http://127.0.0.1/v1/embeddings \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "local_embed/qwen3-embedding-4b",
+    "model": "local-embeddings",
     "input": [
       "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: What is the capital of China?",
       "The capital of China is Beijing."
@@ -928,9 +999,9 @@ Instruct: Given a web search query, retrieve relevant passages that answer the q
 Query:
 ```
 
-AnythingLLM prepends the value exactly, including the final colon. Do not set a
-passage prefix. If either prefix is changed after documents have been embedded,
-re-embed those documents so stored vectors match future queries.
+AnythingLLM prepends the value exactly, including the final colon. Do not set
+a passage prefix. If either prefix is changed after documents have been
+embedded, re-embed those documents so stored vectors match future queries.
 
 ### Download and build
 
@@ -974,17 +1045,109 @@ OpenAI's `dimensions` truncation. If a vector store needs a smaller
 Matryoshka dimension (for example 1024), truncate the returned vector and
 renormalize client-side. Do not expect GoModel to do it.
 
-### vLLM and CPU fallback
+### GPU and CPU fallback
 
-The vLLM block requests `--gpu-memory-utilization 0.8`, which can leave too
-little unified memory for `qwen-embed`. When deliberately switching to vLLM,
-either omit `qwen-embed` from the start command, run the embedding server
-CPU-only by setting `EMBED_GPU_LAYERS=0`, or lower vLLM's utilization. Basalt
-remains the default and has enough headroom for `qwen-embed`.
+`qwen-embed` defaults to `EMBED_GPU_LAYERS=99` and uses about 8 GiB beside
+Basalt, which fits within the 384K stack's ~28-32 GiB headroom. If memory is
+tight (for example during heavy Docling conversion or an unexpected
+allocation), set `EMBED_GPU_LAYERS=0` in `.env` for CPU-only embeddings and
+recreate `qwen-embed`.
 
 There is no idle-zero mode: llama.cpp loads the model at startup and stays
 resident. That is intentional. The footprint is small next to Basalt, and cold
 starts would add latency to every indexing job.
+
+### 7.1 Local ASR (NVIDIA Speech NIM + `asr-bridge`)
+
+The always-on `nemotron-nim` service runs NVIDIA's Speech NIM
+(`nvcr.io/nim/nvidia/nemotron-asr-streaming:1.5`, arm64) serving
+`nvidia/nemotron-3.5-asr-streaming-0.6b` with the
+`name=nemotron-asr-streaming,type=multi,batch_size=32` INT8 TensorRT profile,
+which is prebuilt for the GB10 (cc 12.1). Requires an NVIDIA AI Enterprise
+license and `NGC_API_KEY` in `.env.ngc` (mode `600`); GoModel never receives
+that key. The NIM downloads its cached model profile into the `nim_cache`
+volume on first boot (uid/gid `1000` fixed by `nim-cache-init`) and measures
+about 9 GiB total (~5.9 GiB container RSS plus ~4 GiB GPU) at `batch_size=32`.
+This fits the ~8-12 GiB local ASR budget. The `batch_size=128` profile needs
+about 12 GiB GPU + 9 GiB CPU; `batch_size=512` requires 48 GiB-class GPUs.
+
+Nemotron ASR Streaming NIM serves Riva gRPC `StreamingRecognize` (50051) and
+an incomplete Realtime WebSocket surface, but no OpenAI file-upload endpoint.
+The internal `asr-bridge` container translates both GoModel surfaces into
+`StreamingRecognize`:
+
+- `POST /v1/audio/transcriptions` — accepts any ffmpeg-decodable upload
+  (WAV, MP3, M4A, FLAC, OGG, WebM), normalizes to 16 kHz mono PCM16 s16le,
+  streams in 100 ms chunks, and returns `json`, `text`, or `verbose_json`
+  (with `words` when `timestamp_granularities[]=word`). `stream=true` emits
+  OpenAI-shaped `transcript.text.delta` / `transcript.text.done` / `[DONE]`
+  SSE events.
+- `GET /v1/realtime?intent=transcription` — accepts GoModel/OpenAI GA
+  transcription events (`session.update`, `input_audio_buffer.append`,
+  `commit`, `done`, `clear`), streams 16 kHz mono PCM16 over one gRPC session,
+  and returns incremental `conversation.item.input_audio_transcription.delta`
+  plus `.completed` with `words` and `usage: {"type": "duration", "seconds": ...}`
+  so GoModel's realtime usage tap records the session.
+
+`language` defaults to `auto` (the model's multilingual language-ID prompt
+conditioning); clients can force a locale such as `en-US` or `hi-IN`.
+`ASR_BRIDGE_API_KEY` authenticates GoModel to the bridge. Neither container
+publishes a host port or has a Caddy route, and no passthrough/bypass route is
+enabled: GoModel's `/v1/audio/transcriptions` and `/v1/realtime` are the only
+client paths, so keys, allowlists, `log_audio_bodies: false`, and usage
+tracking apply to both.
+
+### 7.2 Local TTS (Qwen3-TTS 0.6B CustomVoice + `tts-bridge`)
+
+The always-on `tts-bridge` service runs the official
+`Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` checkpoint (~2.4 GiB on disk) with
+`qwen-tts==0.1.1` and `torch==2.9.1+cu130` in bfloat16 on CUDA 13 (GB10 sm_121).
+It uses PyTorch SDPA attention rather than compiling FlashAttention on Arm64,
+and serializes generation with an asyncio lock because one GPU model is
+resident. It publishes no host port and has no Caddy route; GoModel reaches it
+at `tts-bridge:8000/v1` and exposes `/v1/audio/speech` plus the voice-discovery
+extension `/v1/audio/voices?model=local-tts`.
+
+Endpoints implemented by the bridge (all authenticated with the internal
+`TTS_BRIDGE_API_KEY`, except `/health`):
+
+- `POST /v1/audio/speech` — OpenAI JSON body (`input`, optional `voice`,
+  `language`, `response_format`, `speed`, `instructions`, `max_new_tokens`).
+  `input` is capped at 4000 characters. GoModel's injected `alloy` is mapped to
+  `TTS_DEFAULT_VOICE` (`vivian`); everything else is validated against the
+  checkpoint's 9 built-in speakers (`vivian`, `serena`,
+  `uncle_fu`, `dylan`, `eric`, `ryan`, `aiden`, `ono_anna`, `sohee`), with
+  `ryan` and `aiden` English-native. `language` defaults to `Auto` and
+  accepts any of the 10 supported languages. `response_format` supports `wav`
+  (default), `mp3`, `flac`, `pcm`, `aac`, and `opus` (non-WAV/PCM encoding and
+  `speed` 0.25-4.0 use ffmpeg). `instructions` is passed as `instruct`
+  best-effort: the 0.6B CustomVoice checkpoint does not advertise instruction
+  style control. Audio is 24 kHz mono.
+- `GET /v1/audio/voices?model=...` — GoModel voice discovery shape
+  `{"voices": [{"id": ..., "name": ...}]}`.
+- `GET /v1/models` — single allowlisted model ID.
+- `GET /health` — `503` while loading, `200` with `status: ok` and
+  `loaded: true` once ready (matches the Compose healthcheck).
+
+Download the checkpoint once (the `speech_tokenizer` directory is included in
+the same repo, so no separate tokenizer download is needed):
+
+```bash
+mkdir -p "$HOME/models/tts"
+hf download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice \
+  --local-dir "$HOME/models/tts/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+docker compose build tts-bridge
+```
+
+`$HOME/models/tts` is mounted read-only at `/models`; the image contains no
+model weights and runs as uid/gid `1000` with `HOME=/data`. Expected VRAM
+footprint is ~4-6 GiB (2.4 GiB bfloat16 weights plus CUDA/torch runtime),
+inside the headroom beside 384K Basalt (~52.7 GiB), `qwen-embed` (~8 GiB), and
+the ASR NIM (~9 GiB). There is no automatic failover, and
+`logging.log_audio_bodies: false` keeps synthesized audio out of GoModel's
+SQLite request log. Clients use the exact virtual alias `LOCAL_TTS_ALIAS`
+(default `local-tts`), which redirects to `qwen3-tts/<TTS_MODEL_ALIAS>`;
+managed keys must allow the provider-qualified target ID.
 
 ## 8. GoModel gateway
 
@@ -996,6 +1159,8 @@ Client surfaces:
 
 - OpenAI-compatible: `/v1/models`, `/v1/chat/completions`, `/v1/responses`,
   `/v1/embeddings`, `/v1/audio/transcriptions`, and related `/v1/*` routes.
+- Realtime transcription: `GET /v1/realtime?intent=transcription&model=local-asr`
+  WebSocket upgrade (OpenAI Realtime transcription events).
 - Anthropic-compatible: `/gomodel/v1/messages`.
 - Dashboard: `/gomodel/admin/dashboard`.
 - Health: `/gomodel/health`; `/gomodel/healthz` is an alias.
@@ -1023,9 +1188,10 @@ Logging:
 Provider model metadata:
 
 - `config/gomodel/config.yaml` is the only place that can attach `modes`,
-  context limits, and prices cleanly.
-- The `vllm`, `basalt`, `local_embed`, `opencode_go`, and `opencode_embed`
-  blocks are mounted read-only at `/app/config/config.yaml`.
+  context limits, capabilities, and prices cleanly.
+- The `basalt`, `llama-cpp`, `nemotron-nim`, `qwen3-tts`, `opencode-go`, and
+  `opencode-embed` blocks are mounted read-only at `/app/config/config.yaml`.
+  There is no `vllm` or `audiocpp` block.
 - Environment variables still win over the file, except that an env
   `<PROVIDER>_MODELS` list replaces the YAML list and drops metadata.
 
@@ -1040,10 +1206,14 @@ Public tunnel traffic uses HTTPS to Cloudflare and plain HTTP from
 - Root `/` returns `404`.
 - `/v1/*` rewrites to `/gomodel/v1/*`.
 - `/gomodel/*` proxies to GoModel.
-- `/basalt/*` proxies only dashboard assets, health, and read-only data
-  endpoints; Basalt's model API is not proxied.
+- `/basalt/*` proxies only dashboard assets, health, and key-protected read-only
+  data/status endpoints; Basalt's model API and mutating controls are not
+  proxied. This includes the v0.10.0 dashboard's relative `web/`, `fonts/`,
+  `api/state/stream`, `api/monitor`, `api/logs`, `props`, and `v1/status`
+  routes used by the console.
 - `/vllm/*` strips the prefix and proxies to `CADDY_VLLM_UPSTREAM`
-  (`host.docker.internal:8000` by default). This is an operations escape hatch.
+  (`host.docker.internal:8000` by default). This is an operations escape hatch
+  with no bundled service.
 - `/docling/*` strips the prefix and proxies to Docling Serve.
 - `/caddy/healthz` returns `ok`.
 
@@ -1056,11 +1226,6 @@ RFC1918, Docker bridge, and IPv6 private/link-local ranges. Add
 If `CADDY_ALLOWED_NETWORKS` is narrowed, add the tunnel subnet from
 `docker network inspect localme_tunnel`. Caddy sees cloudflared's IP as the
 remote address; use Cloudflare Access/rules for public-client identity.
-
-`vLLM` still listens on `0.0.0.0:8000` with host networking. Do not describe
-that direct port or `/vllm/*` as the client surface. The isolation phase would
-bind vLLM to the Docker bridge and update `CADDY_VLLM_UPSTREAM` to
-`172.17.0.1:8000`.
 
 ### Security notes
 
@@ -1093,31 +1258,41 @@ bind vLLM to the Docker bridge and update `CADDY_VLLM_UPSTREAM` to
   shell command. Anyone with the token can run a connector for the tunnel.
   Rotate a compromised token in Cloudflare and disconnect existing replicas
   before updating `.env.cloudflare` and recreating `cloudflared`.
-- **vLLM is privileged and on the host network.** The container runs
-  `privileged` with host networking and host IPC; treat it as host root. Port
-  `8000` listens on all host interfaces. When no `VLLM_API_KEY` is set, anyone
-  on the LAN can bypass GoModel and call `/v1`, `/invocations`, `/metrics`, and
-  `/health`. Keep port `8000` behind a host firewall or on a trusted network,
-  and do not expose it to the internet.
-- **`VLLM_API_KEY` is a partial layer.** The bundled image authenticates every
-  route except `/health`, `/ping`, `/load`, and `/version`; stock vLLM protects
-  only the OpenAI `/v1` routes. `/health` stays open either way.
-- **The vLLM image is third-party.** Pin `VLLM_IMAGE` to a digest and review
-  upstream changes before pulling `latest`.
+- **`/vllm/*` bypasses GoModel.** There is no bundled vLLM service and no
+  vLLM key in `.env.example`. If an external server listens on host port
+  `8000`, keep it behind a host firewall or trusted network and never expose
+  `/vllm/*` through the Cloudflare Tunnel.
+- **The NGC key is a credential.** Keep `NGC_API_KEY` in `.env.ngc` (mode
+  `600`, ignored by git), never in `.env`, documentation, or a shell command.
+  GoModel receives every `.env` variable through `env_file` and must not
+  receive the NGC key. Rotate it in NGC if exposed and recreate
+  `nemotron-nim`. `ASR_BRIDGE_API_KEY` is a separate internal credential
+  shared only by `gomodel` and `asr-bridge`; clients always use GoModel keys.
+- **`tts-bridge` is internal-only.** It publishes no host port and has no Caddy
+  route; `TTS_BRIDGE_API_KEY` authenticates GoModel to the bridge only, and
+  clients always use GoModel keys at `/v1/audio/speech`. Speech inputs/outputs
+  are excluded from the request log by `logging.log_audio_bodies: false`.
+  The 0.6B CustomVoice checkpoint is a read-only host mount, and the image
+  runs as uid/gid `1000` with PyTorch 2.9.1+cu130, `qwen-tts==0.1.1`, and
+  bfloat16 SDPA attention.
+- **Live ASR stays behind GoModel.** `/v1/realtime?intent=transcription`
+  upgrades through Caddy to GoModel's WebSocket relay and then to
+  `asr-bridge`; no passthrough provider or direct Caddy route to `asr-bridge`
+  or `nemotron-nim` is enabled.
 - **Basalt exposes only its dashboard at the edge.** It has no host port, and
-  Caddy proxies only `/basalt/*` dashboard assets, health, and key-protected
-  read-only data endpoints. Basalt's model API is not proxied. Set
-  `BASALT_API_KEY` and keep `BASALT_UMA_CF=1`.
-- **The Basalt image is built from a third-party fork.** The Dockerfile pins
-  the full commit SHA and verifies it, but review the fork before rebuilding or
-  changing `BASALT_BUILD_COMMIT`. The `.basalt` pack is mounted read-only.
+  Caddy proxies `/basalt/*` dashboard assets, health, and key-protected
+  read-only endpoints. Basalt's model API and mutating controls are not
+  proxied. Set `BASALT_API_KEY` and mount `/models` read-only. The wrapper
+  image runs as uid 1000 with a read-only install tree and no FFmpeg; the
+  official release archive and `uv` are pinned by SHA-256 in the Dockerfile.
+- **Mistral 5 Nano is image-only.** `--vision dynamic` accepts images; video is
+  not supported by this model/pack. Through GoModel, remote `http(s)` image
+  URLs are not enabled; clients must send `data:` URLs. The media cache is
+  in-memory only.
 - **`qwen-embed` is internal-only.** It publishes no host port and has no Caddy
   route. `EMBED_API_KEY` is mandatory and authenticates GoModel to llama.cpp,
   but it is an internal credential, not a replacement for GoModel keys. The
   GGUF is mounted read-only and needs no writable volume.
-- **vLLM cache data is sensitive.** The host Hugging Face and compile caches
-  contain model weights and generated artifacts. Protect them like other local
-  data.
 - **Docling fetches URLs supplied by the caller.** The `http` source kind makes
   the container request an address chosen by the caller, and it sits on the
   default network. It is reachable only through Caddy's LAN allowlist, and
@@ -1133,11 +1308,9 @@ bind vLLM to the Docker bridge and update `CADDY_VLLM_UPSTREAM` to
   both files.
 - **Expose only what you need.** The LAN-facing listener is Caddy on port `80`.
   GoModel is loopback-only on `8080`, Docling has no host port, `qwen-embed` has
-  no host port and no Caddy route, and Basalt exposes only its dashboard through
-  Caddy. `cloudflared` has no host port and shares only the `tunnel` network
-  with Caddy. vLLM remains on `0.0.0.0:8000` until the isolation phase; firewall
-  it or bind it to the Docker bridge, then use `/vllm/*` through Caddy. Do not
-  expose `/vllm/*` through the Cloudflare Tunnel.
+  no host port and no Caddy route, and Basalt exposes only its dashboard
+  through Caddy. `cloudflared` has no host port and shares only the `tunnel`
+  network with Caddy.
 
 ## 10. Docling Serve
 
@@ -1165,9 +1338,8 @@ Defaults this Compose file sets, and why:
 | `DOCLING_SERVE_API_KEY` | unset unless `DOCLING_API_KEY` is set | The container's start command unsets a blank value, because the app rejects an empty key but treats an absent one as "no auth". |
 
 `DOCLING_NUM_WORKERS` defaults to `2`; lower it to `1` if conversions contend
-with the active local engine or hit out-of-memory errors. Docling uses the same
-GPU as the active local engine, so conversions and inference contend for memory
-and compute.
+with Basalt or hit out-of-memory errors. Docling uses the same GPU as Basalt,
+so conversions and inference contend for memory and compute.
 
 The CUDA image requires NVIDIA driver `>= 580`. The image defaults to
 `ghcr.io/docling-project/docling-serve-cu13:main`, which floats because
@@ -1250,73 +1422,89 @@ Security notes:
 ### Cold boot
 
 On a cold boot, start Basalt first and wait for health before starting the
-rest. Basalt sizes its expert cache from `MemAvailable`; letting it make that
-plan before `qwen-embed` takes its ~8 GiB avoids a reduced initial expert-cache
-plan.
+rest. Basalt sizes its expert cache and unified-memory plan from `MemAvailable`;
+letting it make that plan before `qwen-embed` (~8 GiB) and `nemotron-nim`
+(~9 GiB) take their memory avoids a reduced initial plan.
 
 ```bash
 docker compose up -d basalt
+docker compose ps basalt
+# wait for healthy, or watch logs briefly:
 docker compose logs -f basalt
-# Ctrl-C the log once Basalt reports loaded, then:
+# Ctrl-C the log once Basalt reports loaded and healthy, then:
 docker compose up -d
 docker compose ps
 ```
 
-Expected: `basalt`, `qwen-embed`, `gomodel`, `docling-serve`, `caddy`, and
-`cloudflared` are `Up`. vLLM is not started. `cloudflared` needs a valid
-`TUNNEL_TOKEN` in `.env.cloudflare`; otherwise it exits/restarts.
+Expected: `basalt`, `qwen-embed`, `nim-cache-init` (Exited 0),
+`nemotron-nim`, `asr-bridge`, `tts-bridge`, `gomodel`, `docling-serve`, `caddy`,
+and `cloudflared` are `Up` (`nim-cache-init` completed). `cloudflared` needs a
+valid `TUNNEL_TOKEN` in `.env.cloudflare`; `nemotron-nim` needs `NGC_API_KEY`
+in `.env.ngc` and downloads its model profile into `nim_cache` on first boot,
+so initial startup can take several minutes.
 
 ### Logs
 
 ```bash
 docker compose logs -f basalt
 docker compose logs -f qwen-embed
+docker compose logs -f nemotron-nim asr-bridge
+docker compose logs -f tts-bridge
 docker compose logs -f gomodel caddy
 docker compose logs -f docling-serve
 docker compose logs -f cloudflared
-
-# After uncommenting the vllm block:
-docker compose logs -f vllm
 ```
 
-### Restart
+### Restart and recreate
 
 ```bash
 docker compose restart basalt
 docker compose restart qwen-embed
+docker compose restart nemotron-nim asr-bridge
+docker compose restart tts-bridge
 docker compose restart gomodel caddy
 docker compose restart docling-serve
 docker compose restart cloudflared
-
-# After uncommenting the vllm block:
-docker compose restart vllm
 ```
 
-Restarting `basalt`, `vllm`, or `qwen-embed` reloads the model, which takes
-minutes for the generation engines and a few seconds for embeddings. `restart`
-does not reload `.env`, `.env.cloudflare`, or `config/gomodel/config.yaml`.
-After changing any of those, recreate the affected containers:
+Restarting `basalt` or `qwen-embed` reloads the model, which takes minutes for
+Basalt and a few seconds for embeddings. `restart` does not reload `.env`,
+`.env.ngc`, or `.env.cloudflare`. After changing any of those files,
+`config/gomodel/config.yaml`, or `config/caddy/Caddyfile`, recreate the
+affected containers:
 
 ```bash
 docker compose up -d --force-recreate basalt
 docker compose up -d --force-recreate qwen-embed
+docker compose up -d --force-recreate nemotron-nim asr-bridge
+docker compose up -d --force-recreate tts-bridge
 docker compose up -d --force-recreate gomodel caddy
 docker compose up -d --force-recreate docling-serve
 docker compose up -d --force-recreate cloudflared
-
-# After uncommenting the vllm block:
-docker compose up -d --force-recreate vllm
 ```
 
-Changing `BASALT_KV`, `BASALT_PARALLEL`, `BASALT_MAX_CONTEXT`, or
-`BASALT_MODEL_FILE` requires recreating Basalt; remember to switch to it first
-so vLLM is not resident. Changing `EMBED_CONTEXT`, `EMBED_MODEL_FILE`,
-`EMBED_API_KEY`, or another `EMBED_*` value requires recreating `qwen-embed`,
-and the GoModel provider must be recreated when `EMBED_BASE_URL`,
-`EMBED_MODEL_ALIAS`, or `EMBED_API_KEY` changes.
+Changing `BASALT_MAX_CONTEXT`, `BASALT_MAX_RUNNING`, `BASALT_KV`,
+`BASALT_MODEL_FILE`, or another `BASALT_*` value requires recreating Basalt.
+When changing `BASALT_MAX_CONTEXT`, also update the Basalt `context_window` in
+`config/gomodel/config.yaml` and recreate `gomodel`. Changing `EMBED_CONTEXT`,
+`EMBED_MODEL_FILE`, `EMBED_API_KEY`, or another `EMBED_*` value requires
+recreating `qwen-embed`, and `gomodel` must be recreated when `EMBED_BASE_URL`,
+`EMBED_MODEL_ALIAS`, or `EMBED_API_KEY` changes. Changing `NIM_TAGS_SELECTOR`,
+`NGC_API_KEY`, or `NIM_IMAGE` requires recreating `nemotron-nim`; changing
+`ASR_BRIDGE_API_KEY`, `ASR_MODEL_ALIAS`, `ASR_BRIDGE_BASE_URL`, or
+`docker/asr-bridge/app.py` requires rebuilding/recreating `asr-bridge` and
+recreating `gomodel` when its endpoint or key changes. Changing
+`TTS_MODEL_DIR`, `TTS_MODEL_HOST_DIR`, `TTS_DEFAULT_VOICE`, or
+`TTS_BRIDGE_API_KEY` requires recreating `tts-bridge`, and recreating `gomodel`
+when the key or `TTS_MODEL_ALIAS` changes; changing `docker/tts-bridge/app.py`
+or `requirements.txt` requires rebuilding/recreating `tts-bridge`.
 
-Editing `providers.vllm` in `config/gomodel/config.yaml` only needs
-`docker compose restart gomodel`.
+If `basalt_data` was created by an older image with a different UID, fix its
+ownership before starting the new image:
+
+```bash
+docker run --rm -v localme_basalt_data:/data alpine chown -R 1000:1000 /data
+```
 
 ### Cloudflare Tunnel
 
@@ -1357,8 +1545,8 @@ Editing `providers.vllm` in `config/gomodel/config.yaml` only needs
 5. Before relying on the public hostname, protect the full Caddy surface:
    use Cloudflare Access for `/gomodel/*`, `/basalt/*`, and `/docling/*`; set
    `DOCLING_API_KEY` in `.env` and recreate `docling-serve` if Docling is
-   reachable; block `/vllm/*` at Cloudflare or keep vLLM off. `/v1/*` still
-   requires GoModel keys.
+   reachable; block `/vllm/*` at Cloudflare or leave no server behind it.
+   `/v1/*` still requires GoModel keys.
 
 To change the token later, update `.env.cloudflare` and recreate `cloudflared`.
 Removing a public or private-hostname route, or an Access policy, is done in
@@ -1371,18 +1559,14 @@ docker compose pull
 docker compose up -d --wait --wait-timeout 1800
 ```
 
-The `vllm` block is commented out by default, so `docker compose pull` skips
-it. Uncomment it first if switching to vLLM, then run
-`docker compose pull vllm` and start with
-`docker compose up -d --wait --wait-timeout 3600`.
-
-GoModel follows `enterpilot/gomodel:latest`. vLLM follows
-`eugr/spark-vllm-b12x:latest` by default; pin `VLLM_IMAGE` to a digest if
-reproducible pulls matter. Basalt is built locally from the pinned fork;
-rebuild it with `docker compose build basalt` after changing
-`BASALT_BUILD_COMMIT` or the Dockerfile. `qwen-embed` is built locally from
-pinned llama.cpp; rebuild it with `docker compose build qwen-embed` after
-changing `EMBED_BUILD_COMMIT` or `docker/embed/Dockerfile`. Docling Serve
+GoModel follows `enterpilot/gomodel:latest`. Basalt is built locally from the
+official v0.10.0 release archive pin in `docker/basalt/Dockerfile`; rebuild it
+with `docker compose build basalt` after changing `BASALT_VERSION`,
+`BASALT_ARCHIVE_SHA256`, the `uv` pin, or the Dockerfile. `qwen-embed` is built
+locally from pinned llama.cpp; rebuild it with `docker compose build qwen-embed`
+after changing `EMBED_BUILD_COMMIT` or `docker/embed/Dockerfile`. `asr-bridge`
+and `tts-bridge` are local Python images; rebuild them after changing their
+code, requirements, or pinned versions. Docling Serve
 follows `DOCLING_IMAGE`, which defaults to the floating
 `docling-serve-cu13:main` tag because upstream publishes no release tags for
 the CUDA builds; pin a digest to stop `docker compose pull` from moving it
@@ -1401,15 +1585,14 @@ Docling CUDA image. To update one service only, name it:
 docker compose down --remove-orphans
 ```
 
-This stops Basalt, `qwen-embed`, any active vLLM service, `cloudflared`, and
-the rest of the stack, disconnects the remote hostname, and frees the GPU.
-`--remove-orphans` also removes an engine container whose block is currently
-commented out. It keeps the `gomodel_data`, `caddy_data`, `caddy_config`, and
-`basalt_data` volumes, including dashboard keys, usage, and future TLS state.
-The `.env.cloudflare` token file remains on disk and is not deleted by Compose.
-The host Hugging Face, compile, and Basalt engine caches remain on disk. The
-`.basalt` model pack and the embedding GGUF are read-only host bind mounts and
-are never deleted by Compose.
+This stops Basalt, `qwen-embed`, `cloudflared`, and the rest of the stack,
+disconnects the remote hostname, and frees the GPU. `--remove-orphans` also
+removes stale containers from the retired vLLM service if one still exists. It
+keeps the `gomodel_data`, `caddy_data`, `caddy_config`, and `basalt_data`
+volumes, including dashboard keys and usage. The `.env.cloudflare` token file
+remains on disk and is not deleted by Compose. The host model files and build
+caches remain on disk. The `.basalt` model pack and the embedding GGUF are
+read-only host bind mounts and are never deleted by Compose.
 
 To delete the remaining data as well:
 
@@ -1448,15 +1631,13 @@ docker compose start gomodel
 
 The `caddy_data` and `caddy_config` volumes hold proxy state. They are managed
 by Compose and can be recreated; back them up only if future TLS state matters.
-The `basalt_data` volume holds Basalt's engine log, conversation cache, and
-learned expert placement. It can be recreated; the `.basalt` model pack is a
-read-only host bind mount and is not part of the volume.
+The `basalt_data` volume holds Basalt's engine log and runtime state under
+`HOME=/data`. It can be recreated; the `.basalt` model pack is a read-only host
+bind mount and is not part of the volume.
 
-The vLLM caches are host bind mounts, not named volumes. The Hugging Face cache
-(`$HOME/.cache/huggingface` by default) contains the model weights; back it up
-only if re-downloading about 96 GB is undesirable. The `~/.cache/vllm`,
-`~/.cache/flashinfer`, `~/.cache/b12x`, `~/.triton`, and `~/.tilelang` caches
-can be regenerated. `docker compose down -v` does not delete these host caches.
+The embedding GGUF is a read-only host bind mount. The host build caches for
+`qwen-embed` can be regenerated. `docker compose down -v` does not delete host
+model files or build caches.
 
 ## 12. Verification checklist
 
@@ -1469,7 +1650,24 @@ docker compose ps
 curl -fsS http://127.0.0.1/caddy/healthz
 curl -fsS http://127.0.0.1/gomodel/health
 curl -fsS http://127.0.0.1/docling/ready
+curl -fsS http://127.0.0.1/basalt/health
+docker compose ps tts-bridge
+curl -fsS http://127.0.0.1/v1/audio/voices?model=local-tts \
+  -H "Authorization: Bearer $GOMODEL_MASTER_KEY"
 ```
+
+Basalt health and doctor:
+
+```bash
+docker inspect --format '{{.State.Health.Status}}' localme-basalt
+docker compose run --rm --entrypoint basalt basalt doctor \
+  /models/Mistral-5-Nano-Preview-MXFP4.basalt
+```
+
+Expected: Compose health `healthy`; `/basalt/health` returns `status: ok`,
+`loaded: true`, `service: basalt` (HTTP 503 with `status: loading` while it
+loads). The doctor checks the NVIDIA driver, GB10 GPU, cuBLAS 13, Python
+environment against `uv.lock`, model file, and server port.
 
 Model catalog:
 
@@ -1479,10 +1677,21 @@ curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   http://127.0.0.1/v1/models | jq -r '.data[].id'
 ```
 
-Expected: the configured cloud chat IDs, `opencode_embed/qwen3-embedding-8b`,
-`local_embed/qwen3-embedding-4b`, `basalt/qwen3.8-flash-next`,
-`vllm/qwen3.8-flash-next`, and the exact `qwen3.8-flash-next` alias. The vLLM
-entry stays listed even when vLLM is stopped.
+Expected: the configured cloud chat IDs, `opencode-embed/qwen3-embedding-8b`,
+`llama-cpp/qwen3-embedding-4b`, `local-embeddings`, `basalt/local-llm`, the
+exact `local-llm` alias, `nemotron-nim/nemotron-3.5-asr-streaming-0.6b`, and
+`local-asr`. There is no `local_embed/...`, `audiocpp/...`, or `vllm/...` entry.
+Check Basalt metadata:
+
+```bash
+curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
+  http://127.0.0.1/v1/models/local-llm | jq '.metadata // .data.metadata // .'
+```
+
+Expected metadata includes `display_name: "Mistral 5 Nano (Basalt)"`,
+`context_window: 393216`, and `vision`/`function_calling`/`reasoning`/
+`prompt_caching` capabilities. The catalog also includes `local-tts` and
+`qwen3-tts/qwen3-tts-0.6b-customvoice`.
 
 Chat:
 
@@ -1490,8 +1699,30 @@ Chat:
 curl -fsS http://127.0.0.1/v1/chat/completions \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"Reply with exactly: ok"}],"max_tokens":512}' | jq
+  -d '{"model":"local-llm","messages":[{"role":"user","content":"Reply with exactly: ok"}],"max_tokens":512}' | jq
 ```
+
+Anthropic-compatible route:
+
+```bash
+curl -fsS http://127.0.0.1/gomodel/v1/messages \
+  -H "x-api-key: $GOMODEL_MASTER_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{"model":"local-llm","max_tokens":64,"messages":[{"role":"user","content":"Say hi"}]}' | jq
+```
+
+Vision (image input): send a small PNG as a base64 `data:` URL through
+`/v1/chat/completions` with `local-llm`; expect an answer describing the image.
+Mistral 5 Nano is image-only (no video); remote `http(s)` image URLs are
+disabled through GoModel.
+
+Concurrency and context: check `/v1/status` and `/props` inside the Basalt
+container. Two concurrent requests to `local-llm` should both run (one queued
+if the pool is busy) with `--max-running 2`; `/props` should report
+`max_context: 393216` and `/v1/status` the single full-context KV pool and
+slots. Repeat a long-prefix request and inspect timings/cache counters to
+confirm prompt checkpoint reuse.
 
 Embeddings:
 
@@ -1499,23 +1730,98 @@ Embeddings:
 curl -fsS http://127.0.0.1/v1/embeddings \
   -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"local_embed/qwen3-embedding-4b","input":"hello"}' \
+  -d '{"model":"local-embeddings","input":"hello"}' \
   | jq '.data[0].embedding | length'
 ```
 
-Expected: `2560`. For a long-input check, send a roughly 32K-token body and
+Expected: `2560`. The `local-embeddings` alias and
+`llama-cpp/qwen3-embedding-4b` should both work; metadata reports
+`context_window: 32768` and embedding mode. For a long-input check, send a
+roughly 32K-token body and
 confirm HTTP `200` and `usage.prompt_tokens` near 32768. The previously
 verified test used 143,999 characters / 32,001 tokens and succeeded at 32K
 context.
 
+Local ASR (batch, SSE, and live WebSocket through GoModel):
+
+```bash
+# NIM readiness and bridge health (no host ports)
+docker compose exec -T nemotron-nim curl -fsS http://127.0.0.1:9000/v1/health/ready
+docker compose exec -T asr-bridge python3 -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read().decode())"
+
+# Batch transcription (auto language detection, 16 kHz mono WAV sample)
+curl -fsS http://127.0.0.1/v1/audio/transcriptions \
+  -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
+  -F model=local-asr -F file=@sample.wav
+
+# Word timestamps or stream=true SSE (transcript.text.delta / done / [DONE])
+curl -fsS http://127.0.0.1/v1/audio/transcriptions \
+  -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
+  -F model=local-asr -F response_format=verbose_json \
+  -F 'timestamp_granularities[]=word' -F file=@sample.wav
+
+# Live streaming: 16 kHz mono PCM16 over GoModel's realtime WebSocket
+ffmpeg -i sample.wav -ar 16000 -ac 1 -f s16le - | python3 -c '
+import sys, base64, json, os, websockets
+key = os.environ["GOMODEL_MASTER_KEY"]
+url = "ws://127.0.0.1/v1/realtime?intent=transcription&model=local-asr"
+data = sys.stdin.buffer.read()
+with websockets.connect(url, additional_headers={"Authorization": "Bearer " + key}) as ws:
+    ws.send(json.dumps({"type": "session.update", "session": {"type": "transcription"}}))
+    for i in range(0, len(data), 3200):
+        ws.send(json.dumps({"type": "input_audio_buffer.append",
+                            "audio": base64.b64encode(data[i:i+3200]).decode()}))
+    ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+    ws.send(json.dumps({"type": "input_audio_buffer.done"}))
+    while True:
+        ev = json.loads(ws.recv())
+        if ev["type"].startswith("conversation.item.input_audio_transcription"):
+            print(ev["type"], ev.get("delta") or ev.get("transcript"))
+        if ev["type"] == "conversation.item.input_audio_transcription.completed":
+            break
+'
+```
+
+Expected: the English sample returns `"What is natural language processing?"` and
+the Hindi sample returns `"वे एक साथ खेल रहे हैं।"` with `language` omitted;
+live deltas appear during streaming and `.completed` carries `words` and
+`usage: {"type": "duration", "seconds": ...}`. MP3/M4A uploads decode via
+ffmpeg. `log_audio_bodies: false` keeps the uploaded bytes out of SQLite.
+
+Local TTS (through GoModel):
+
+```bash
+# Voice discovery and WAV synthesis (9 preset voices, default vivian)
+curl -fsS "http://127.0.0.1/v1/audio/voices?model=local-tts" \
+  -H "Authorization: Bearer $GOMODEL_MASTER_KEY"
+curl -fsS http://127.0.0.1/v1/audio/speech \
+  -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"local-tts","input":"Hello from LocalmE.","voice":"vivian","response_format":"wav"}' \
+  --output /tmp/opencode/speech.wav
+```
+
+Expected: `/v1/audio/voices` lists 9 IDs (`aiden`, `dylan`, `eric`,
+`ono_anna`, `ryan`, `serena`, `sohee`, `uncle_fu`, `vivian`); speech returns
+24 kHz mono PCM WAV (or the requested `mp3`/`flac`/`pcm`/`aac`/`opus`) with
+reasonable volume and no clipping. `tts-bridge` uses ~2.7 GiB GPU in `nvidia-smi`.
+
 Exposure checks:
 
 ```bash
-docker port localme-qwen-embed             # no output
-docker port localme-cloudflared            # no output
-docker port localme-caddy                  # 80/tcp only
+docker port localme-basalt                   # no output
+docker port localme-qwen-embed               # no output
+docker port localme-nemotron-nim             # no output
+docker port localme-asr-bridge               # no output
+docker port localme-tts-bridge               # no output
+docker port localme-cloudflared              # no output
+docker port localme-caddy                    # 80/tcp only
 ss -ltn | grep -E ':443\b' || echo 443_closed   # no listener
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/qwen-embed   # 404
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/asr-bridge   # 404
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/tts-bridge   # 404
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/nemotron-nim # 404
 ```
 
 Cloudflare Tunnel checks (replace `<tunnel-host>` with the public hostname):
@@ -1541,12 +1847,19 @@ GPU and memory:
 
 ```bash
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader
-docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}' localme-basalt localme-qwen-embed
+docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}' \
+  localme-basalt localme-qwen-embed localme-nemotron-nim localme-asr-bridge
 free -h
 ```
 
-With Basalt and default embeddings: Basalt around 71-72 GiB GPU, llama-server
-around 8 GiB GPU. If experts are on the SSD or memory is below the floor, see
+With Basalt and default embeddings, the 2026-12-22 validation observed about
+`52.7 GiB` for `basalt` and `8,008 MiB` for `llama-server` in `nvidia-smi`,
+and about `50 GiB` `MemAvailable` with the six-service stack up and Docling
+idle. With the ASR NIM (`type=multi,batch_size=32`) and bridge added, observed
+container RSS is ~5.9 GiB for `nemotron-nim` and ~43 MiB for `asr-bridge`, and
+~41 GiB `MemAvailable` remains with the full stack idle. The conservative
+~28-32 GiB headroom budget remains the planning floor for the OS and Docling
+under load. If experts spill or memory is below the floor, see
 [Troubleshooting](#13-troubleshooting).
 
 ## 13. Troubleshooting
@@ -1555,51 +1868,62 @@ around 8 GiB GPU. If experts are on the SSD or memory is below the floor, see
 |---|---|---|
 | `401 Unauthorized` | Missing or wrong key, or wrong header | Use `Authorization: Bearer <key>` or `x-api-key: <key>`. Confirm the key in `.env` or the dashboard. |
 | `503 model registry not ready: no models have been loaded yet` | GoModel is still starting, or no provider is reachable | Wait a few seconds and retry. Check `docker compose logs gomodel` for provider errors. |
-| `/gomodel/v1/models` has no `opencode_go/...` entries | `OPENCODE_API_KEY` is blank or invalid | Set a valid key in `.env`, then `docker compose up -d --force-recreate gomodel`. |
+| `/gomodel/v1/models` has no `opencode-go/...` entries | `OPENCODE_API_KEY` is blank or invalid | Set a valid key in `.env`, then `docker compose up -d --force-recreate gomodel`. |
 | Upstream returns `403 Workspace access denied` | The key's workspace has no Go access, or the model is not enabled for it | Verify the Go subscription and enabled models in the OpenCode Console, and use a key from that workspace. |
-| `/gomodel/v1/models` has no `vllm/...` entries | `VLLM_BASE_URL` is blank, so GoModel skipped the provider | Check `.env`, then `docker compose up -d --force-recreate gomodel`. The allowlist keeps the entries listed even while vLLM is stopped. |
-| Local chat fails but the model is listed | Neither engine is healthy, the active engine is still loading, or the model ID does not match | Wait for the active engine, then retry. Both engines serve `LOCAL_MODEL_ALIAS`; confirm it matches the IDs in `/v1/models`. |
-| `connection refused` to vLLM | vLLM is stopped, commented out, or did not bind port `8000` | Follow [Switching engines](#switching-engines) to enable the `vllm` block, then check `docker compose logs vllm` and `ss -ltnp \| grep ':8000'`. |
-| Port `8000` already in use | The old `vllm_node`/launch script or another service owns the port | Stop it (`docker stop vllm_node` or Ctrl-C the launcher), then switch to vLLM. Do not run both. |
-| `Conflict. The container name "/localme-..." is already in use` | A stale container, or a second copy of the stack, holds the pinned `container_name`. `compose down` cannot remove a container the project does not own | `docker rm -f localme-<service>`, then `docker compose up -d`. To run a second copy side by side, use a distinct project and drop or rename the `container_name` entries. |
-| `vllm` container is restarting | Port conflict, GPU not visible, model download failure, or OOM | Check `docker compose logs --tail=200 vllm` (after uncommenting the block); verify `nvidia-smi`, the model cache, and that port `8000` is free. |
-| vLLM stays unhealthy for a long time | Cold AOT compile or model loading | Warm starts take about 4 minutes; cold starts can take much longer. Watch `docker compose logs -f vllm` for startup progress. |
-| Model download fails | Missing `HF_TOKEN` for a gated model, network failure, or disk full | Export `HF_TOKEN` for the downloader, check `df -h`, then rerun `docker compose --profile setup run --rm vllm-download`. |
-| GPU out of memory | Other GPU processes or too-large vLLM settings | Stop other GPU workloads; lower `--gpu-memory-utilization`, `--max-model-len`, or `--max-num-seqs` in the compose command. With vLLM active, stop `qwen-embed` or set `EMBED_GPU_LAYERS=0`. |
+| `vllm/...` no longer appears in `/v1/models` | Expected: the vLLM provider and bundled service were retired | Use `local-llm` through GoModel. `/vllm/*` is only an ops escape hatch for an external server. |
+| Local chat fails but `local-llm` is listed | Basalt is stopped, still loading, or unreachable; no failover exists | Wait for `localme-basalt` health or inspect `docker compose logs basalt`; retry. |
+| `/basalt/health` returns `503` | The model is loading (`--health-loading 503`) | Wait; check progress in the JSON or Basalt logs. A cold load can take minutes. |
+| `/basalt/health` returns `200` but `loaded` is false or Compose stays unhealthy | Model still loading or engine restarting | Follow `docker compose logs -f basalt`; verify the model file and memory floor. |
+| `basalt` container is restarting | Model missing/unreadable, legacy env var rejection, port conflict, CUDA/cuBLAS mismatch, or OOM | Check `docker compose logs --tail=200 basalt`. Run `basalt doctor`; remove legacy `BASALT_*`; confirm `nvidia-smi` and model path. |
+| `basalt-entrypoint: model is not readable: /models/...` | Wrong `BASALT_MODEL_HOST_DIR` or `BASALT_MODEL_FILE` | Put the pack at the expected host path or set both variables; the mount is read-only. |
+| `basalt-entrypoint: BASALT_KV must be fp8 or int8` | `q4_0` or an old fork KV value was requested | Use `fp8` (default) or `int8` for Mistral 5 Nano. |
+| `basalt-entrypoint: BASALT_KV_POOL must be on` | `N` or `full` was requested | Set `BASALT_KV_POOL=on`; v0.10.0 refuses N\|full for Mistral 5 because the pool holds one full-context conversation plus slot state. |
+| `basalt-entrypoint: BASALT_VISION must be dynamic` | `cpu` or a GPU sidecar was requested | Set `BASALT_VISION=dynamic`; Mistral 5 Nano is image-only. |
+| `basalt-entrypoint: ... belongs to the legacy Basalt fork` | Old fork env vars (`BASALT_PARALLEL`, `BASALT_UMA_CF`, `BASALT_BUILD_*`, etc.) are still present | Remove them from `.env` or overrides and recreate Basalt. |
+| Permission error writing `/data` or `~/.cache/basalt` | `basalt_data` was created with another UID, or the mount is wrong | `docker run --rm -v localme_basalt_data:/data alpine chown -R 1000:1000 /data`, then recreate Basalt. |
+| `basalt doctor` says the Python environment lacks packages or has wrong versions | `.venv` was not built from `uv.lock` or the image is stale | Rebuild with `docker compose build --no-cache basalt`; do not install packages into the image manually. |
+| `basalt doctor` cannot find CUDA 13/cuBLAS, or reports no Blackwell GPU | Image cannot see the GPU/driver libraries, or host driver too old | Confirm `nvidia-smi` on the host, driver `>= 580.95.05`, and Compose GPU reservation; keep the base image's `LD_LIBRARY_PATH`. |
+| `basalt doctor` reports port 8080 busy | Another process/server already holds the port in the container | Stop the stale container/process or recreate Basalt; the service does not publish host port 8080. |
+| Basalt image build fails on archive or uv checksum | Upstream asset changed, download truncated, or build arg wrong | Verify the pins in `docker/basalt/Dockerfile` and re-run `docker compose build basalt`. |
+| Basalt start fails or runs out of memory at 384K | Insufficient unified memory, another GPU workload still resident, or reserves too low | `docker compose down --remove-orphans`, wait for memory release, check `free -h` (~85 GiB `MemAvailable`), `docker stats`, `nvidia-smi`; keep reserves `12288`/`4096`. |
+| Experts spill or host memory is below floor | Not enough free UMA, another service competing, or reduced reserves | Stop other GPU workloads/Docling conversion, confirm cold-start order (Basalt first), verify reserves, restart Basalt. |
+| 384K is not viable / repeated OOM | The 384K working set does not fit beside other host workloads | Set `BASALT_MAX_CONTEXT=262144`, update `context_window` in `config/gomodel/config.yaml` to `262144`, recreate `basalt` and `gomodel`. Do not use `BASALT_KV_POOL=full` or `N`. |
 | `qwen-embed` is unhealthy or restarts | The GGUF is missing, `EMBED_API_KEY` is blank, or the model file name is wrong | Check `docker compose logs qwen-embed`; verify the file under `$HOME/models/embedding` and set `EMBED_MODEL_FILE` / `EMBED_MODEL_HOST_DIR`. The entrypoint refuses a blank key. |
 | `/v1/embeddings` returns `401` | GoModel and `qwen-embed` have different `EMBED_API_KEY` values, or the client key is wrong | Use the same `EMBED_API_KEY` for both containers, then recreate `qwen-embed` and `gomodel`; use the GoModel master key or a managed key for the client request. |
-| `/v1/embeddings` has no `local_embed/...` model | GoModel was started before `EMBED_API_KEY` / `EMBED_BASE_URL` were set, or the provider allowlist is stale | Set the `EMBED_*` values in `.env`, then `docker compose up -d --force-recreate gomodel`. |
+| `/v1/embeddings` has no `llama-cpp/...` or `local-embeddings` model | GoModel was started before `EMBED_API_KEY` / `EMBED_BASE_URL` were set, or the provider allowlist is stale | Set the `EMBED_*` values in `.env`, then `docker compose up -d --force-recreate gomodel`. The retired `local_embed/...` ID returns `404 model_not_found`. |
 | Local embedding returns a dimension other than 2560 | A different GGUF or model alias is being served | Check `EMBED_MODEL_FILE` and `EMBED_MODEL_ALIAS`; Qwen3-Embedding-4B returns 2560 full dimensions. |
-| vLLM returns `401` | `VLLM_API_KEY` is set on the server but not in GoModel, or the values differ | Set the same `VLLM_API_KEY` in `.env`, then recreate with `docker compose up -d --force-recreate vllm gomodel`. |
-| Cache permission errors | Root-owned files from a previous container | Run the downloader to repair ownership, or `sudo chown -R "$(id -u):$(id -g)" ~/.cache/huggingface`. |
-| Dashboard loads but data requests fail | Not logged in, or the master key is wrong | Log in with `GOMODEL_MASTER_KEY`. Admin API calls need `Authorization: Bearer <master-key>`. |
-| `.env` changes have no effect | The container was restarted instead of recreated | Run `docker compose up -d --force-recreate gomodel caddy`. |
-| Port `8080` already in use | Another service owns the loopback fallback port | Change `GOMODEL_PORT` in `.env`, then recreate GoModel. |
+| `nemotron-nim` fails to start or cannot download its model | Missing/invalid `NGC_API_KEY` in `.env.ngc`, missing NVAIE license, root-owned `nim_cache`, or profile mismatch on GB10 | Check `docker compose logs nemotron-nim`; create `.env.ngc` with mode `600`, confirm NGC access, verify `NIM_TAGS_SELECTOR` includes `type=multi,batch_size=32` for GB10, and recreate `nim-cache-init` then `nemotron-nim` to fix volume ownership. |
+| `asr-bridge` is unhealthy or `/v1/audio/transcriptions` returns `502` | `ASR_BRIDGE_API_KEY` mismatch, NIM gRPC not ready, or bridge container rebuilt with mismatched key | Check `docker compose logs asr-bridge` and `/health`; use the same `ASR_BRIDGE_API_KEY` for `gomodel` and `asr-bridge` and recreate both. |
+| `local-asr` returns `404 model_not_found` | Model alias omitted from managed key allowlist or GoModel was not recreated after config change | Managed keys resolve virtual aliases to their targets: allow `nemotron-nim/nemotron-3.5-asr-streaming-0.6b`, then recreate `gomodel`. |
+| ASR upload fails with `400 could not decode audio` or an empty transcript | Unsupported/corrupt container or not 16 kHz mono speech after normalization | Upload WAV, MP3, M4A, FLAC, OGG, or WebM; the bridge decodes to 16 kHz mono PCM16 via ffmpeg. For live WebSocket, send 16 kHz mono PCM16 `s16le` (declared in the client; no header is present on raw PCM). |
+| Live `/v1/realtime?intent=transcription` returns `502` or closes with `1008` | Wrong GoModel key, unsupported `intent`, or Caddy buffering | Use `Authorization: Bearer <gomodel-key>` and `intent=transcription`; Caddy `/v1/*` uses `flush_interval -1`. Only GoModel's `/v1/realtime` is supported; there is no passthrough or direct port. |
+| ASR container memory pressure or Basalt expert spill after enabling NIM | `batch_size=128` (12 GiB GPU + 9 GiB CPU) or larger competing with Basalt/Docling | Keep `NIM_TAGS_SELECTOR=name=nemotron-asr-streaming,type=multi,batch_size=32`, start Basalt first on cold boot, and check `free -h` (~41 GiB `MemAvailable` with full stack idle). |
+| `/v1/audio/speech` returns `503` or `502` | `tts-bridge` is loading (~2.4 GiB checkpoint, ~15 s) or unhealthy; check `docker compose logs tts-bridge` and `docker compose ps tts-bridge`. |
+| `/v1/audio/speech` returns `401` | GoModel and `tts-bridge` have different `TTS_BRIDGE_API_KEY` values, or the client key is wrong. Use the same internal key for both and recreate both; clients use GoModel keys. |
+| `/v1/audio/speech` returns `400 unknown voice` or `unsupported language` | Use a voice ID from `GET /v1/audio/voices?model=local-tts` and one of the 10 supported languages (or `Auto`). GoModel injects `voice: "alloy"` when a client omits `voice`; the bridge maps `alloy` to `TTS_DEFAULT_VOICE` (`vivian`). Any other unsupported voice returns 400 (AnythingLLM swallows upstream errors and shows only "failed to play"). |
+| `local-tts` returns `404 model_not_found` | Managed keys must allow `qwen3-tts/qwen3-tts-0.6b-customvoice` (virtual aliases resolve to targets first); recreate `gomodel` after config changes. |
+| `tts-bridge` fails to start with `model config not found` | Download `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` into `$HOME/models/tts/Qwen3-TTS-12Hz-0.6B-CustomVoice` or set `TTS_MODEL_HOST_DIR` / `TTS_MODEL_DIR` and recreate `tts-bridge`. |
+| PyTorch warns about GPU capability 12.1 vs max 12.0 | `torch==2.9.1+cu130` falls back to PTX JIT on GB10 sm_121; generation is verified working (~2.7 GiB GPU). Do not treat the warning as a failure. |
+| Vision request fails on an `http(s)` image URL | Remote URL fetching is not enabled through GoModel to Basalt | Send the image as a `data:image/...;base64,...` URL; image-only for Mistral 5 Nano. |
+| Vision request fails on video input | Mistral 5 Nano is image-only and the image has no FFmpeg | Use images, not video. Do not add FFmpeg unless deliberately changing the wrapper/model policy. |
+| Dashboard loads but data requests fail | Not logged in, or the master key is wrong | Log in with `GOMODEL_MASTER_KEY`. Admin API calls need `Authorization: Bearer <master-key>`. Basalt protected data views need `BASALT_API_KEY`. |
+| `/basalt/` was cached from an older image or assets 404 | Wrong URL missing trailing slash, or old/unbuilt image | Use `http://<host>/basalt/`; rebuild/recreate Basalt; check `config/caddy/Caddyfile` routes the v0.10.0 dashboard endpoints. |
+| `.env` changes have no effect | The container was restarted instead of recreated | Run `docker compose up -d --force-recreate gomodel caddy` (and the affected service). |
+| Port `8080` already in use on the host | Another service owns the loopback fallback port | Change `GOMODEL_PORT` in `.env`, then recreate GoModel. |
 | A model shows under Models but not under Chat/Audio | The model has no `modes` metadata: it is absent from the ai-model-list catalog and its id matches no heuristic token | Declare `metadata: modes: [chat]` or `[audio_transcription]` on its entry in `config/gomodel/config.yaml`, then `docker compose up -d --force-recreate gomodel`. Note that an env `<PROVIDER>_MODELS` list shadows the file's model list and drops its metadata. |
-| A model returns `404 model_not_found` | The model is not in the provider allowlist | Add the exact ID to the `opencode_go`, `opencode_embed`, `local_embed`, `vllm`, or `basalt` block in `config/gomodel/config.yaml`, then recreate GoModel. |
+| A model returns `404 model_not_found` | The model is not in the provider allowlist | Add the exact ID to the `basalt`, `llama-cpp`, `opencode-go`, or `opencode-embed` block in `config/gomodel/config.yaml`, then recreate GoModel. |
 | Port `80` already in use | Another service is bound to the edge port | Change `CADDY_HTTP_PORT` in `.env`, then recreate `caddy`. |
 | `502 Bad Gateway` from Caddy | The target is still starting or unhealthy | Check `docker compose ps` and the target log. |
-| `502 Bad Gateway` on `/vllm/*` only | vLLM is optional and currently commented out, or it is not healthy | Use `/v1` with `qwen3.8-flash-next`, or follow [Switching engines](#switching-engines) to enable vLLM. |
+| `502 Bad Gateway` on `/vllm/*` only | No external server is listening on `CADDY_VLLM_UPSTREAM` (default host port 8000); no bundled vLLM exists | This is expected without an external ops server. Use `/v1` with `local-llm` for inference. |
 | Connection closed with no response | The client source is not in `CADDY_ALLOWED_NETWORKS` | Connect from the LAN/loopback, add the source CIDR to `CADDY_ALLOWED_NETWORKS`, or use a tunnel that presents a private/loopback source. Recreate `caddy`. |
 | `502 Bad Gateway` on `/docling/*` only | Docling Serve is starting or unhealthy; the first conversion also warms the models | Check `docker compose logs docling-serve` and `docker compose ps docling-serve`. Set `DOCLING_LOAD_MODELS_AT_BOOT=true` to move model loading to boot. |
 | Docling conversion fails with `no kernel image is available` or `torch.cuda.is_available()` is `False` | The CUDA build has no usable kernels for this GPU, or the driver is below `580` | Use the CPU image: `DOCLING_IMAGE=ghcr.io/docling-project/docling-serve-cpu:v1.41.0` and `DOCLING_DEVICE=cpu`, then recreate. |
 | Docling returns `401`/`403` after setting `DOCLING_API_KEY` | The client does not send the key | Send `X-Api-Key: <key>` on every request. |
 | `/docling/ui/` loads blank or its assets 404 | The URL lost its trailing slash, so relative asset paths resolve against `/` | Use `http://<host>/docling/ui/`, or open `http://<host>/docling` and let it redirect. |
 | `/docling/scalar` cannot load the schema | Known upstream limitation: that page requests `/openapi.json` without the prefix | Use `/docling/docs` or `/docling/redoc`, which work under the prefix. |
-| Out of memory while converting with vLLM running | Docling and vLLM are competing for unified memory | Set `DOCLING_NUM_WORKERS=1`, or run Docling on the CPU image. |
+| Out of memory while converting with Basalt running | Docling and Basalt are competing for unified memory | Set `DOCLING_NUM_WORKERS=1`, set `EMBED_GPU_LAYERS=0` if needed, or run Docling on the CPU image. |
 | `docker pull` for Docling fails with `denied: denied` from `ghcr.io` | A stale `ghcr.io` credential in `~/.docker/config.json` is sent instead of an anonymous token | Run `docker logout ghcr.io` (the image is public), or `docker login ghcr.io` with a current token. |
 | `/gomodel/admin` returns `404` | GoModel is running without `BASE_PATH=/gomodel` | Recreate GoModel with the current Compose file. |
-| `basalt-entrypoint: model is not readable: /models/...` | Wrong `BASALT_MODEL_HOST_DIR` or file name | Put the pack at `$HOME/models/basalt/Qwen3.8-FN-NVFP4-DQ6_K.basalt`, or set both variables; the mount is read-only. |
-| `BASALT_PARALLEL must be between 2 and 8` | Set to 1 or above 8 | Use `2` (the default and minimum) or another value in 2..8. |
-| `BASALT_KV must be int8 or q4_0` | `k8v4` or `nvfp4` was requested | Use `int8`; only fall back to `q4_0` if two full slots squeeze the expert cache. |
-| `BASALT_UMA_CF must be 1` | `BASALT_UMA_CF=0` was set | Remove it. The MemAvailable patch is required on the GB10. |
-| Basalt health stays `starting` for a long time | The model is still loading, or the container is restarting | Follow `docker compose logs -f basalt`; a cold load is slower than a warm one. |
-| `experts live in VRAM` is below 100% or `file (SSD)` is nonzero | Not enough free UMA, or the UMA patch is off | Stop vLLM/other GPU work, verify `MemAvailable >= 75 GiB`, keep `BASALT_UMA_CF=1`, and restart Basalt. |
-| `400` on a tool call | The fork's intermittent tool-call issue, more likely at 4 slots | Keep `BASALT_PARALLEL=2`. GoModel does not retry `400`; retrying a malformed call would not help. |
-| Calls to `qwen3.8-flash-next` fail with an upstream error, but the model is listed | The active engine is stopped, still loading, or unreachable | Wait for health and retry. There is no automatic failover; start the intended engine or follow [Switching engines](#switching-engines). |
-| `/gomodel/v1/models` has no `basalt/...` or `qwen3.8-flash-next` | `BASALT_API_KEY` is blank, so GoModel skipped the provider declaration at startup | Set `BASALT_API_KEY` in `.env`, then `docker compose up -d --force-recreate gomodel`. |
-| Both `localme-vllm` and `localme-basalt` are running | An engine block was uncommented and started before the other was stopped | Run `docker compose down --remove-orphans`, keep only one engine block uncommented, set `LOCAL_ENGINE` to match, then `docker compose up -d --wait`. |
-| Engine start times out or runs out of memory | Another process still holds UMA, or the old engine was not fully stopped | Check `docker stats`, `nvidia-smi`, and `free -h`; wait for `MemAvailable` to reach 75 GiB (Basalt) or 95 GiB (vLLM) before starting. |
 | `cloudflared` restarts or tunnel shows Inactive | `TUNNEL_TOKEN` is missing, blank, invalid, or was rotated; `.env.cloudflare` is missing or file permissions/format are wrong | Put the current token in `.env.cloudflare`, then `docker compose up -d --force-recreate cloudflared`; check `docker compose logs --tail=100 cloudflared`. If the token was exposed, rotate it in Cloudflare and disconnect existing replicas first. |
 | Public hostname returns `404` or Cloudflare says no route | The tunnel token identifies the connector, but no Published application route exists or the hostname/path does not match | Add or fix the route in **Networking → Tunnels → Routes** with Service URL `http://caddy:80`. Do not add local ingress config for a token-managed tunnel. |
 | Public or private hostname returns `502` or connection error | Caddy is unhealthy, not attached to the `tunnel` network, or the route targets `localhost:80`/the wrong service | Use Service URL `http://caddy:80`; confirm `docker network inspect localme_tunnel` shows only Caddy and cloudflared; recreate Caddy after network changes; check `docker compose logs caddy`. |
@@ -1607,29 +1931,44 @@ around 8 GiB GPU. If experts are on the SSD or memory is below the floor, see
 | Public API call redirects to Cloudflare Access login | An Access application protects that path | Send Access service-token headers, add a policy/bypass for `/v1` while keeping GoModel keys, or adjust the Access application. |
 | `cloudflared` cannot resolve or reach `gomodel`, `basalt`, `qwen-embed`, or `docling-serve` | Expected: the connector joins only the `tunnel` network shared with Caddy | Do not attach it to the default network. Route only to `http://caddy:80`. |
 | `TUNNEL_TOKEN` ended up in `.env` | Main `.env` is loaded into GoModel and other containers through `env_file` | Move the token to `.env.cloudflare`, remove it from `.env`, rotate the token in Cloudflare if exposed, then recreate `gomodel` and `cloudflared`. |
+| Old `localme-basalt` image/container or Qwen pack is still present | Post-migration cleanup not completed | After validating the new stack, remove stale containers/images and `Qwen3.8-FN-NVFP4-DQ6_K.basalt` to recover disk. Do not remove the Mistral pack. |
 
 ## 14. Change impact matrix
 
 | Change | Also update or verify |
 |---|---|
-| `LOCAL_MODEL_ALIAS` | Both engines' served names, the GoModel virtual model, client configs, README examples. Recreate `basalt`, `vllm` (if active), and `gomodel`. |
-| `LOCAL_ENGINE` | The uncommented engine block in `docker-compose.yml`, the running engine, and the GoModel virtual target. Recreate `gomodel`. |
-| `EMBED_CONTEXT` | The `local_embed` provider's `context_window` in `config/gomodel/config.yaml`, README/AGENTS figures, and the `qwen-embed` and `gomodel` containers. |
+| `LOCAL_MODEL_ALIAS` | Basalt served alias, GoModel provider metadata, virtual model source/target, client configs, README examples. Recreate `basalt` and `gomodel`. |
+| `BASALT_MODEL_ALIAS` | Defaults to `LOCAL_MODEL_ALIAS`; changing it breaks the shared-name guarantee unless both Basalt and GoModel metadata/virtual target follow. Recreate `basalt` and `gomodel`. |
+| `LOCAL_EMBEDDINGS_ALIAS` | GoModel virtual model source, client configs, managed-key allowlists, and README/AGENTS examples. Recreate `gomodel`. |
+| `LOCAL_ASR_ALIAS` | GoModel virtual model source, client configs, managed-key allowlists, and README/AGENTS examples. Recreate `gomodel`. |
+| `ASR_MODEL_ALIAS` | Model ID served by `asr-bridge`, `nemotron-nim` provider metadata/virtual target, client examples, managed-key allowlists, and usage labels. Recreate `asr-bridge` and `gomodel`. |
+| `ASR_BRIDGE_API_KEY` | GoModel and `asr-bridge`; recreate both. |
+| `ASR_BRIDGE_BASE_URL` / `RIVA_URI` | GoModel or `asr-bridge` only; recreate affected service(s). |
+| `NIM_TAGS_SELECTOR`, `NIM_IMAGE`, or `.env.ngc` (`NGC_API_KEY`) | NIM profile memory estimate (8-12 GiB budget), NGC credential isolation, README/AGENTS figures. Recreate `nemotron-nim`; never put `NGC_API_KEY` in `.env`. |
+| `docker/asr-bridge/app.py` or `requirements.txt` | Rebuild `asr-bridge`, verify batch + SSE + live WebSocket through GoModel. |
+| `LOCAL_TTS_ALIAS` | GoModel virtual model source, client configs, managed-key allowlists, and README/AGENTS examples. Recreate `gomodel`. |
+| `TTS_MODEL_ALIAS` | Model ID served by `tts-bridge`, `qwen3-tts` provider metadata/virtual target, client examples, managed-key allowlists, and usage labels. Recreate `tts-bridge` and `gomodel`. |
+| `TTS_BRIDGE_API_KEY` | GoModel and `tts-bridge`; recreate both. |
+| `TTS_BRIDGE_BASE_URL`, `TTS_MODEL_DIR`, `TTS_MODEL_HOST_DIR`, `TTS_DEFAULT_VOICE`, `TTS_DEFAULT_LANGUAGE` | Recreate `tts-bridge`; recreate `gomodel` when the base URL changes. |
+| `docker/tts-bridge/app.py` or `requirements.txt` | Rebuild `tts-bridge`, verify voice discovery + WAV/MP3 speech through GoModel. |
+| `EMBED_CONTEXT` | The `llama-cpp` provider's `context_window` in `config/gomodel/config.yaml`, README/AGENTS figures, and `qwen-embed` and `gomodel` containers. |
 | `EMBED_UBATCH` | Compute-memory expectations; it must be less than or equal to `EMBED_CONTEXT`. Recreate `qwen-embed`. |
-| `EMBED_MODEL_ALIAS` | The local embedding ID in client docs and managed-key allowlists. Recreate `qwen-embed` and `gomodel`. |
+| `EMBED_MODEL_ALIAS` | Served model ID at llama.cpp, provider-qualified `llama-cpp/<id>` ID, virtual target for `local-embeddings`, client docs, and managed-key allowlists. Recreate `qwen-embed` and `gomodel`. |
 | `EMBED_API_KEY` | Both GoModel and `qwen-embed`; recreate both. |
 | `EMBED_BASE_URL` | GoModel only; recreate `gomodel`. |
-| A provider model list | `config/gomodel/config.yaml`, and never an env `<PROVIDER>_MODELS` list. Recreate `gomodel`. |
-| `BASALT_MODEL_ALIAS` | It defaults to `LOCAL_MODEL_ALIAS`; changing it breaks the shared-name guarantee unless both engines follow. Recreate `basalt` and `gomodel`. |
-| `BASALT_PARALLEL`, `BASALT_KV`, `BASALT_MAX_CONTEXT` | Basalt memory budget and fallback notes. Recreate `basalt`. |
-| `BASALT_BUILD_COMMIT` or Basalt Dockerfile | Image tag/pin, build, and the migration note. Rebuild `basalt`. |
-| `BASALT_MODEL_FILE` | Host path and read-only mount. Recreate `basalt`. |
-| `VLLM_IMAGE` or vLLM command | Digest pin, host-network assumption, port `8000` exposure, and served name. Recreate `vllm`. |
-| `VLLM_BASE_URL` / `CADDY_VLLM_UPSTREAM` | GoModel and Caddy upstreams; recreate `gomodel` and `caddy`. |
+| A provider key or provider-qualified model prefix | `config/gomodel/config.yaml` provider blocks and virtual model targets, client configs, managed-key allowlists, README/AGENTS IDs, and usage history labels. Recreate `gomodel`. |
+| A provider model list or metadata | `config/gomodel/config.yaml`, and never an env `<PROVIDER>_MODELS` list. Recreate `gomodel`. |
+| `BASALT_MAX_CONTEXT` | The Basalt `context_window` in `config/gomodel/config.yaml`, memory estimates, README/AGENTS figures, and `basalt` and `gomodel` containers. Default remains 384K unless fallback approved. |
+| `BASALT_MAX_RUNNING`, `BASALT_KV`, `BASALT_KV_POOL`, `BASALT_VISION`, `BASALT_MEDIA_CACHE` | Basalt memory/serving behavior; recreate `basalt`. Keep `BASALT_KV_POOL=on` and `BASALT_VISION=dynamic` for Mistral 5 Nano. |
+| `BASALT_PROMPT_CACHE`, `BASALT_CHECKPOINT_POOL_MIB`, conversation cache settings | Prefix-caching/memory behavior; recreate `basalt`. Conversation cache defaults stay 0/0. |
+| `BASALT_VRAM_RESERVE_MIB`, `BASALT_RAM_RESERVE_MIB` | Host headroom for OS, embeddings, Docling, and the local ASR NIM; recreate `basalt`. |
+| `BASALT_VERSION`, `BASALT_COMMIT`, `BASALT_ARCHIVE_SHA256`, `BASALT_CUDA_TAG`, or Basalt Dockerfile | Image tag/pin, release archive/uv checksums, build, and doctor verification. Rebuild `basalt`. |
+| `BASALT_MODEL_FILE` or `BASALT_MODEL_HOST_DIR` | Host path and read-only `/models` mount; recreate `basalt`. Filename must be a plain file name. |
+| `BASALT_API_KEY` | GoModel and Basalt (and dashboard key); recreate both. |
+| A Caddy route or `CADDY_VLLM_UPSTREAM` | AGENTS architecture, README endpoint table, security notes, and public-block rules. Recreate `caddy`. |
 | `CADDY_ALLOWED_NETWORKS` | Tunnel source CIDRs. Recreate `caddy`. |
-| A Caddy route or port | AGENTS architecture, README endpoint table, and security notes. Recreate `caddy`. |
 | `DOCLING_IMAGE`, `DOCLING_DEVICE`, or Docling defaults | README/AGENTS Docling notes and the GPU fallback. Recreate `docling-serve`. |
-| Logging policy in `config.yaml` | Confirm vectors and audio are still excluded from SQLite. Restart or recreate `gomodel`. |
+| Logging policy in `config.yaml` | Confirm vectors and audio are still excluded from SQLite. Recreate `gomodel`. |
 | `TUNNEL_TOKEN` / `.env.cloudflare` | Never add it to `.env`. Rotate in Cloudflare if exposed, keep the file mode `600`, and recreate `cloudflared`. Recreate `gomodel` too if the token ever sat in `.env`. |
 | `cloudflared` image, command, or network | Keep it outbound-only, no host ports, `--no-autoupdate`, and only on `tunnel` with Caddy. Current image pin: `cloudflare/cloudflared:2026.12.0`. Recreate `cloudflared`. |
 | Caddy networks or `tunnel` network | Only Caddy and cloudflared may share `tunnel`; recreate Caddy and cloudflared. Keep Caddy's Docker subnet inside `CADDY_ALLOWED_NETWORKS`. If the `openai.barsana.internal` alias changes, update the Cloudflare route origin and recreate Caddy. |
@@ -1642,13 +1981,25 @@ around 8 GiB GPU. If experts are on the SSD or memory is below the floor, see
 |---|---|---|
 | 2026-12-13 | Add local Qwen3-Embedding-4B via llama.cpp (`c4302b1`) | Always-on local embeddings without a fixed GPU reservation beside Basalt. |
 | 2026-12-13 | Normalize local model IDs to lowercase with hyphens (`6e3ad0f`) | One consistent client-facing naming rule; version dots retained. |
-| 2026-12-13 | Expose only the shared local model name (`4f351a7`) | Clients cannot pin vLLM; one alias routes through `LOCAL_ENGINE`. |
+| 2026-12-13 | Expose only the shared local model name (`4f351a7`) | Clients cannot pin an engine; one alias routes through GoModel. |
 | 2026-12-14 | Raise local embedding context from 8192 to 32768 (`3d02232`) | Use the model's published 32K maximum; keep `EMBED_UBATCH=8192`. |
 | 2026-12-14 | Document AnythingLLM prefixes as blank (`6f21c27`) | Qwen wants a newline before `Query:`; AnythingLLM's field is single-line. |
 | 2026-12-15 | Add permanent Cloudflare Tunnel connector with token in `.env.cloudflare` | Outbound-only remote access without router port forwarding; connector joins only the private `tunnel` network with Caddy so it can reach only `caddy:80`. Keeping the token out of `.env` prevents GoModel from receiving it through `env_file`. |
 | 2026-12-15 | Add the `openai.barsana.internal` Docker DNS alias to Caddy on the `tunnel` network | Gives a Cloudflare private-hostname route a stable origin name while keeping the tunnel restricted to Caddy; the alias is not published to the host or LAN. |
 | 2026-12-15 | Keep Caddy HTTP-only and leave port `443` closed | LAN TLS needs a certificate and client trust; remote HTTPS already terminates at Cloudflare. An unused TLS listener or published port would only widen the attack surface. |
+| 2026-12-22 | Replace the legacy Basalt fork and Qwen 3.8 Flash Next with official Basalt v0.10.0 wrapping the prebuilt `sm_121` release archive and Mistral 5 Nano | Native Arm64/sm_121 release artifacts remove local compilation and the legacy fork pin; Mistral 5 Nano fits a 384K, two-slot, vision, prefix-cached configuration with roughly 28-32 GiB headroom. |
+| 2026-12-22 | Rename the shared local client alias to `local-llm` | Keep one engine-agnostic client name across the model and engine replacement; update GoModel virtual redirect and metadata together. |
+| 2026-12-22 | Set Basalt serving defaults: 384K, `--max-running 2`, `fp8` KV, `--kv-pool on`, dynamic image-only vision, media cache, 6 checkpoints/4096 MiB pool, 0 conversation cache, 12 GiB VRAM + 4 GiB RAM reserves | Matches approved serving shape and memory budget; v0.10.0 refuses full/N pools for Mistral 5 and image-only vision avoids video/FFmpeg needs. |
+| 2026-12-22 | Retire the bundled vLLM service/downloader and GoModel `vllm` provider; keep Caddy `/vllm/*` as an operations-only escape hatch | Removes the Qwen-specific second engine and env surface while preserving an explicit, non-client path for an external server. |
+| 2026-12-22 | Remove the obsolete Qwen 3.8 model pack and old containers/images after validation | Recover about 123 GiB of disk only after the Mistral 5 stack passes health, chat, embeddings, vision, concurrency, prompt-cache, and memory checks. |
+| 2026-12-22 | Normalize all GoModel provider keys to lowercase hyphens: `local_embed` -> `llama-cpp`, `opencode_go` -> `opencode-go`, `opencode_embed` -> `opencode-embed`; add the exact `local-embeddings` virtual alias and migrate active managed-key allowlists | One naming rule for both unqualified client model IDs and provider-qualified IDs: lowercase with hyphens. The provider name identifies llama.cpp's `llama-server` as the hosting engine, while `local-embeddings` mirrors `local-llm` as the engine-agnostic client ID. Clean cutover; no compatibility aliases for old IDs. |
 
+
+
+
+| 2026-12-27 | Add permanent local ASR: NVIDIA Speech NIM `nemotron-asr-streaming:1.5` (`type=multi,batch_size=32`, INT8 TensorRT on GB10) serving `nvidia/nemotron-3.5-asr-streaming-0.6b`, plus an internal OpenAI-compatible `asr-bridge` translating `/v1/audio/transcriptions` and `/v1/realtime?intent=transcription` to NIM's Riva gRPC `StreamingRecognize`. Expose as `local-asr` → `nemotron-nim/nemotron-3.5-asr-streaming-0.6b` through GoModel with auto language detection, `ASR_BRIDGE_API_KEY` internal auth, and `NGC_API_KEY` isolated in `.env.ngc`. | User chose NVIDIA NIM over audio.cpp/NeMo while requiring both batch and live streaming through GoModel; the bridge gives both modes GoModel keys, allowlists, usage tracking, and `log_audio_bodies: false` without enabling any passthrough/bypass route. Measured ~9 GiB total for the ASR profile fits the planned 8-12 GiB budget, leaving ~41 GiB `MemAvailable` beside 384K Basalt. |
+| 2026-12-27 | Remove all hinglish-dub / VaniDub Studio additions: Caddy `/dub` route and tunnel-subnet abort, the `../pyvideotrans/run` bind mount, all README/AGENTS docs, the sibling `~/.sources/hinglish-dub` repo, and the dub commits/artifacts in `~/.sources/pyvideotrans` (reset to upstream `89f5ba6`) | User asked to remove all dub work and keep the rest of the stack unchanged; no host dub process was running and ~26 GiB of disk was freed. |
+| 2026-12-27 | Add local TTS: Qwen3-TTS 12Hz 0.6B CustomVoice via an internal OpenAI-compatible `tts-bridge` (official `qwen-tts==0.1.1`, `torch==2.9.1+cu130`, bfloat16 SDPA), exposed as `local-tts` → `qwen3-tts/qwen3-tts-0.6b-customvoice` through GoModel `/v1/audio/speech` and `/v1/audio/voices` | User chose CustomVoice over Base cloning and vLLM-Omni for a predictable ~2.7 GiB GPU footprint beside 384K Basalt, qwen-embed, and the ASR NIM; the bridge reuses the internal-credential + GoModel-only pattern so keys, allowlists, usage, and `log_audio_bodies: false` apply without a bypass route. |
 Keep this table updated when a behavior or boundary changes. Docs-only commits
 do not need an entry unless they change an operating decision.
 
@@ -1656,29 +2007,43 @@ do not need an entry unless they change an operating decision.
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` | Basalt (default), `qwen-embed`, optional vLLM, GoModel, Docling Serve, Caddy, and `cloudflared`; named volumes and private `tunnel` network |
+| `docker-compose.yml` | Basalt v0.10.0 (default, Mistral 5 Nano), `qwen-embed`, `nim-cache-init`, `nemotron-nim`, `asr-bridge`, `tts-bridge`, GoModel, Docling Serve, Caddy, and `cloudflared`; named volumes, and private `tunnel` network |
 | `config/caddy/Caddyfile` | Unified port-80 edge, LAN allowlist, path routing, and the standard `/v1/*` rewrite into GoModel |
-| `config/gomodel/config.yaml` | GoModel's local vLLM, Basalt, and local-embedding model lists, the `LOCAL_ENGINE` redirect, and the audio/embedding request-logging policies |
-| `docker/basalt/Dockerfile` | Pinned Arm64/sm_121 Basalt build on CUDA 13.0.3 with `qwen4exp` |
-| `docker/basalt/entrypoint.sh` | Validates Basalt settings and builds the `basalt serve` command line |
+| `config/gomodel/config.yaml` | GoModel's Basalt, local-embedding, `nemotron-nim`, and `qwen3-tts` model lists, cloud allowlist/pricing, `local-llm`/`local-embeddings`/`local-asr`/`local-tts` redirects, and audio/embedding request-logging policies |
+| `docker/basalt/Dockerfile` | Basalt v0.10.0 official release-archive wrapper on CUDA 13.0.2 runtime, pinned archive + uv, system-Python venv |
+| `docker/basalt/entrypoint.sh` | Validates Mistral 5/v0.10.0 settings, rejects legacy fork vars, and builds the `basalt serve` command line |
 | `docker/embed/Dockerfile` | Pinned Arm64/sm_121 llama.cpp build on CUDA 13.0.3, static llama/ggml libraries |
 | `docker/embed/entrypoint.sh` | Validates embedding settings and builds the `llama-server` command line |
-| `.env.example` | Configuration template for GoModel, the providers, vLLM, Basalt, local embeddings, Docling Serve, and Cloudflare Tunnel notes |
+| `docker/asr-bridge/Dockerfile` | Python 3.12 slim + ffmpeg + pinned FastAPI/uvicorn/nvidia-riva-client for the NIM gRPC-to-OpenAI bridge |
+| `docker/asr-bridge/requirements.txt` | Pinned Python dependencies for `asr-bridge` |
+| `docker/asr-bridge/app.py` | OpenAI `/v1/audio/transcriptions` (json/text/verbose_json/SSE) and `/v1/realtime?intent=transcription` to NIM `StreamingRecognize` translation, 16 kHz mono PCM16 normalization, and internal bearer auth |
+| `docker/tts-bridge/Dockerfile` | CUDA 13.0.3 runtime + pinned `torch==2.9.1+cu130` and `qwen-tts==0.1.1` venv, ffmpeg, uid/gid 1000, read-only `/models` |
+| `docker/tts-bridge/requirements.txt` | Pinned Python dependencies for `tts-bridge` |
+| `docker/tts-bridge/app.py` | Qwen3-TTS 0.6B CustomVoice OpenAI-compatible `/v1/audio/speech`, `/v1/audio/voices`, `/v1/models`, and `/health` with internal bearer auth |
+| `.env.example` | Configuration template for GoModel, the providers, Basalt v0.10.0/Mistral 5, local embeddings, local ASR NIM, local TTS, Docling Serve, and Cloudflare Tunnel notes |
 | `.env.cloudflare.example` | Template for `.env.cloudflare` (tunnel token only; never commit the real file) |
-| `.dockerignore` | Keeps `.env`, `.env.cloudflare`, `.git`, models, and local artifacts out of the build context |
+| `.dockerignore` | Keeps `.env`, `.env.*`, `.git`, models, and local artifacts out of the build context |
 | `.gitignore` | Ignores `.env`, `.env.*` (except `.env.example` and `.env.cloudflare.example`), Python bytecode, and local artifacts |
 | `README.md` | User-facing setup and usage guide |
 | `AGENTS.md` | This maintainer and agent reference |
+| `MEMORY_MANAGEMENT.md` | Workload-group memory model, measured baseline, and the decision to keep all engines hot with current cache/reserve settings |
 
 ## Credits
 
 - [GoModel](https://github.com/enterpilot/gomodel) - AI gateway and reverse proxy
 - [Caddy](https://github.com/caddyserver/caddy) - unified port-80 edge, LAN allowlist, and path routing
 - [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) - outbound-only remote access to Caddy
-- [spark-vllm-docker](https://github.com/eugr/spark-vllm-docker) - DGX Spark vLLM image and recipes
-- [vLLM](https://github.com/vllm-project/vllm) - OpenAI-compatible inference server
-- [Basalt](https://github.com/jesdga95/basalt) and [the Arm64/sm_121 DGX Spark fork](https://github.com/dingzhao100/basalt-arm-sm121-dgxspark) - default local inference engine
-- [Qwen3.8 Flash Next Basalt pack](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) - `.basalt` model file
+- [Basalt](https://github.com/jesdga95/basalt) - local inference engine, official v0.10.0 release archive
+- [uv](https://github.com/astral-sh/uv) - pinned Python environment builder used in the Basalt image
+- [Mistral 5 Nano Basalt pack](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) - `.basalt` model file
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) - local embedding server
-- [Qwen3-Embedding-4B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF) - local embedding model weights
+- [Qwen3-Embedding-4B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF) - local embedding weights
+- [NVIDIA Speech NIM](https://docs.nvidia.com/nim/speech/latest/) and
+  [Nemotron 3.5 ASR Streaming](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) -
+  local streaming ASR via Riva gRPC
+- [NVIDIA Riva Python Client](https://pypi.org/project/nvidia-riva-client/) -
+  gRPC client used by `asr-bridge`
+- [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) and
+  [Qwen3-TTS-12Hz-0.6B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice) -
+  local text-to-speech via `tts-bridge`
 - [Docling](https://github.com/docling-project/docling) and [Docling Serve](https://github.com/docling-project/docling-serve) - document conversion pipeline, models, and API server

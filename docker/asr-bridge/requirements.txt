@@ -1,0 +1,4 @@
+fastapi==0.121.3
+uvicorn[standard]==0.38.0
+python-multipart==0.0.22
+nvidia-riva-client==2.29.0
