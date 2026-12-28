@@ -9,15 +9,18 @@ name: localme
 # Plain `docker compose up -d` starts Basalt (Mistral 5 Nano), the local
 # embedding server, the NVIDIA Nemotron 3.5 ASR Streaming NIM plus its
 # OpenAI-compatible bridge, GoModel, Docling, Caddy, and the Cloudflare Tunnel
-# connector. Basalt needs most of the GB10's unified memory, so never start a
-# second chat generation engine beside it. The NIM is an INT8 ASR profile
-# (~9 GiB total for batch_size=32) inside the planned 8-12 GiB local ASR budget.
-# The old Qwen/vLLM service block has been removed; /vllm/* in Caddy remains an
-# operations-only escape hatch for an external server on host port 8000.
+# connector. The shared PostgreSQL server, its one-shot Cognee provisioner,
+# the Cognee backend API, and the same-origin Cognee UI (`cognee-ui`, no host
+# port) are part of the stack too. Cognee MCP runs locally on the developer
+# machine. See AGENTS.md.
+# The NIM is an INT8 ASR profile (~9 GiB total for batch_size=32) inside the
+# planned 8-12 GiB local ASR budget. The old Qwen/vLLM service block has been
+# removed; /vllm/* in Caddy remains an operations-only escape hatch for an
+# external server on host port 8000.
 
 services:
   gomodel:
-    image: enterpilot/gomodel:latest
+    image: ${GOMODEL_IMAGE:-enterpilot/gomodel@sha256:8f7e753d7c53bd5d11a3d76d33bb848643b200a3cb1500a2c31d20b44b670b8c}
     container_name: localme-gomodel
     restart: unless-stopped
     ports:
@@ -34,15 +37,16 @@ services:
       # path-based.
       BASE_PATH: /gomodel
 
-      # OpenCode Go (cloud). This stack exposes one OPENCODE_API_KEY; map it
-      # to the variable GoModel's native provider expects. A blank key
-      # disables both the chat and embedding providers. The fallback keeps
-      # older .env files working.
-      OPENCODE_GO_API_KEY: ${OPENCODE_API_KEY:-${OPENCODE_GO_API_KEY:-}}
-      # Models OpenCode serves only on its Anthropic-native /messages route.
-      # GoModel's built-in list is only qwen3.7-max; the override keeps that
-      # model and adds the messages-only models in the cloud allowlist.
-      OPENCODE_GO_MESSAGES_MODELS: ${OPENCODE_GO_MESSAGES_MODELS:-qwen3.7-max,qwen3.8-flash,qwen4-max,qwen3.8-max}
+      # OpenCode Go (cloud). Prefer OC_API_KEY exported by the operator's shell
+      # (e.g. from ~/.bashrc), so the credential is never stored in .env; fall
+      # back to OPENCODE_API_KEY / OPENCODE_GO_API_KEY for older setups. Run
+      # `source ~/.bashrc` before recreating gomodel so Compose sees it.
+      OPENCODE_GO_API_KEY: ${OC_API_KEY:-${OPENCODE_API_KEY:-${OPENCODE_GO_API_KEY:-}}}
+      # Optional extra models served only on the Anthropic-native /messages
+      # route. Empty by default: the cloud allowlist in config.yaml is
+      # deepseek-v4.1-flash and hy4-flash, so retired qwen3.x messages models
+      # are no longer registered.
+      OPENCODE_GO_MESSAGES_MODELS: ${OPENCODE_GO_MESSAGES_MODELS:-}
       # The cloud model allowlist, its prices, and the embedding model live
       # in config/gomodel/config.yaml. Do not pass OPENCODE_GO_MODELS here:
       # an env list replaces the YAML list and drops its metadata.
@@ -102,6 +106,184 @@ services:
       # plus the audio and embedding request-logging policies. Env vars still
       # win over anything here.
       - ./config/gomodel/config.yaml:/app/config/config.yaml:ro
+
+  # Shared, application-agnostic PostgreSQL 17 with pgvector. The cluster
+  # starts with only the admin role and maintenance database, no application
+  # schema, role, or extension. Each application is provisioned separately
+  # (database + login role + schema + extension in that schema) by an
+  # idempotent one-shot job; nothing is mounted into docker-entrypoint-initdb.d.
+  # Loopback only: host applications connect on 127.0.0.1, containers on the
+  # Compose network, and remote applications use an SSH tunnel.
+  postgres:
+    image: ${POSTGRES_IMAGE:-pgvector/pgvector:1.0.0-pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061}
+    container_name: localme-postgres
+    restart: unless-stopped
+    env_file:
+      - .env.postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      PGDATA: /var/lib/postgresql/data/pgdata
+      POSTGRES_INITDB_ARGS: --data-checksums
+      TZ: ${TZ:-UTC}
+    command:
+      - postgres
+      - -c
+      - max_connections=100
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - effective_cache_size=2GB
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # One-shot, idempotent provisioning of Cognee's isolated database objects.
+  # The script is generic (APP_* variables); future applications reuse it for
+  # their own database, role, and schema. It does not run on every backend
+  # start, so it is safe for an existing PostgreSQL volume.
+  cognee-db-init:
+    image: ${POSTGRES_IMAGE:-pgvector/pgvector:1.0.0-pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061}
+    container_name: localme-cognee-db-init
+    restart: "no"
+    env_file:
+      - .env.postgres
+      - .env.cognee
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGADMIN_ROLE: postgres
+      APP_NAME: cognee
+      APP_DB: cognee_db
+      APP_ROLE: cognee_user
+      APP_SCHEMA: cognee
+      APP_VECTOR: "1"
+      # With Cognee access control on, pgvector_shared creates one ds_<dataset>
+      # schema per dataset inside cognee_db. Those handlers pin search_path to
+      # ds_<id>, public, so the shared vector extension must live in public.
+      # Cognee's relational tables stay in cognee; the role never gets CREATE
+      # on public and cannot create databases or roles.
+      APP_VECTOR_SCHEMA: public
+      APP_SEARCH_PATH: "cognee, public"
+      APP_ALLOW_CREATE_SCHEMA: "1"
+      APP_ROLE_CONNECTION_LIMIT: "24"
+      APP_DB_CONNECTION_LIMIT: "32"
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./scripts/postgres/provision-app.sh:/scripts/provision-app.sh:ro
+    entrypoint: ["/bin/bash", "/scripts/provision-app.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Cognee backend API. There is no MCP container and no published host port on
+  # the server: LAN clients, the local uvx MCP, and ingestion scripts all reach
+  # Caddy at /cognee/api/v1/* and /cognee/health. Caddy strips /cognee and
+  # rewrites root-relative /api/ Location redirects and auth cookie paths back
+  # under /cognee. Only the backend owns Alembic/data migrations and DB
+  # credentials; MCP has no DB connection. Caddy does not depend on Cognee
+  # health, so a Cognee outage cannot block the inference stack.
+  cognee:
+    image: ${COGNEE_IMAGE:-cognee/cognee:1.6.19@sha256:7c88ad8f01c5617f795aa4ed31e212f9508a3ec7d2dca3072bab7888fda25dba}
+    container_name: localme-cognee
+    restart: unless-stopped
+    env_file:
+      - .env.cognee
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      # PostgreSQL is the relational, vector, graph, and session-cache store.
+      # These volumes hold uploaded source bytes and runtime state. cognee_data
+      # is part of the backup because there is no separate Markdown archive.
+      - cognee_data:/cognee-storage/data
+      - cognee_system:/cognee-storage/system
+    depends_on:
+      postgres:
+        condition: service_healthy
+      cognee-db-init:
+        condition: service_completed_successfully
+      gomodel:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 90s
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 4g
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  # Cognee UI, built from the official 1.6.19 frontend with basePath=/cognee/ui
+  # so its assets and router links work under Caddy's canonical subpath.
+  # No host port, no env_file (no DB credentials), no Caddy dependency on its
+  # health: a UI outage does not block the API or inference stack.
+  cognee-ui:
+    image: ${COGNEE_UI_IMAGE:-localme/cognee-ui:1.6.19}
+    container_name: localme-cognee-ui
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: docker/cognee-ui/Dockerfile
+      args:
+        COGNEE_VERSION: "1.6.19"
+        COGNEE_ARCHIVE_SHA256: df7f745444bd07b79e4f735e6a10713e91c6537d41e8e673b2b08b386b1d24c0
+        UI_BASE_PATH: /cognee/ui
+    environment:
+      TZ: ${TZ:-UTC}
+      # Browser-reachable base URL (never the internal service name). The UI
+      # and API are same-origin on http://barsana by default, so cookies work
+      # without CORS. Override COGNEE_UI_BACKEND_URL only if the UI is served
+      # under a different browser hostname.
+      COGNEE_BACKEND_URL: ${COGNEE_UI_BACKEND_URL:-http://barsana/cognee}
+    depends_on:
+      cognee:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
 
   # Basalt local engine (Mistral 5 Nano on Basalt v0.10.0). Plain
   # `docker compose up -d` starts it. Never run a second generation engine
@@ -252,7 +434,7 @@ services:
   # One-shot ownership fix for a freshly created nim_cache volume. The NIM
   # runs as uid/gid 1000 (nvs) and cannot write to a root-owned Docker volume.
   nim-cache-init:
-    image: alpine:3.21
+    image: alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
     container_name: localme-nim-cache-init
     restart: "no"
     command: ["sh", "-c", "chown -R 1000:1000 /opt/nim/.cache"]
@@ -265,7 +447,7 @@ services:
   # The batch_size=32 profile uses INT8 TensorRT on GB10 (cc 12.1) and needs
   # about 9 GiB CPU + 4 GiB GPU. No host port: asr-bridge is its only client.
   nemotron-nim:
-    image: ${NIM_IMAGE:-nvcr.io/nim/nvidia/nemotron-asr-streaming:1.5}
+    image: ${NIM_IMAGE:-nvcr.io/nim/nvidia/nemotron-asr-streaming@sha256:77e2546deefcb93eeda9c446429cc5ada18ade05f6dc37e0e64580af98035e61}
     container_name: localme-nemotron-nim
     restart: unless-stopped
     env_file:
@@ -384,7 +566,7 @@ services:
     # CUDA builds currently publish only :main and sha256-* tags upstream, so
     # there is no release tag to pin. Keep :main here and pin a digest in .env
     # for reproducible pulls. Requires an NVIDIA driver >= 580.
-    image: ${DOCLING_IMAGE:-ghcr.io/docling-project/docling-serve-cu13:main}
+    image: ${DOCLING_IMAGE:-ghcr.io/docling-project/docling-serve-cu13@sha256:a6bf63fc3d0d4633497dd3629cad96d054162bff20c481ba53f8c094675ccd58}
     container_name: localme-docling-serve
     restart: unless-stopped
     environment:
@@ -463,7 +645,7 @@ services:
   # Unified LAN edge proxy. HTTP only: publish port 80 and nothing else.
   # Port 443 is intentionally unpublished and unserved; do not add it.
   caddy:
-    image: caddy:2.11.9-alpine
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     container_name: localme-caddy
     restart: unless-stopped
     depends_on:
@@ -513,7 +695,7 @@ services:
   # The token is kept in a separate ignored file so GoModel's `env_file: .env`
   # does not receive it. Rotate any token shared in chat/logs before use.
   cloudflared:
-    image: cloudflare/cloudflared:2026.12.0
+    image: cloudflare/cloudflared@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
     container_name: localme-cloudflared
     restart: unless-stopped
     command: tunnel --no-autoupdate run
@@ -536,6 +718,9 @@ volumes:
   caddy_config:
   basalt_data:
   nim_cache:
+  postgres_data:
+  cognee_data:
+  cognee_system:
 
 networks:
   # Private bridge shared only by Caddy and cloudflared.

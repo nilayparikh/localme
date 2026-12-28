@@ -6,6 +6,7 @@
 #   /basalt           Basalt dashboard, assets, health, and read-only data endpoints
 #   /vllm             operations-only escape hatch for an external vLLM (not the client path)
 #   /docling          Docling Serve API, docs, and playground UI
+#   /cognee           Cognee backend API, health, and same-origin UI at /cognee/ui
 #   /caddy            Caddy edge health
 #
 # HTTP only. Port 443 is intentionally not published or served; do not add a
@@ -51,6 +52,44 @@
 	handle @openai {
 		rewrite * /gomodel{uri}
 		reverse_proxy gomodel:8080 {
+			flush_interval -1
+		}
+	}
+
+	# Cognee backend API and UI on the existing Caddy host. There is no new
+	# hostname or site block, and no MCP route. LAN clients, the local uvx MCP,
+	# and ingestion scripts use the base URL http://<host>/cognee; the prefix
+	# is stripped before the backend sees /api/v1/*. Docs/Swagger are not
+	# proxied because their generated links assume root. The UI image is built
+	# with Next.js basePath=/cognee/ui so its assets and links stay under it.
+	#
+	# SECURITY: this is on the catch-all site, so a public Cloudflare Tunnel
+	# hostname routed to Caddy can reach /cognee/* unless Cloudflare blocks it.
+	# Block /cognee/* at the edge for LAN-only memory; the API key or UI login
+	# is still required. Caddy's remote_ip guard sees the connector's Docker IP
+	# and cannot make that distinction.
+	@cognee_api path /cognee/api/v1 /cognee/api/v1/* /cognee/health
+	handle @cognee_api {
+		uri strip_prefix /cognee
+		reverse_proxy cognee:8000 {
+			flush_interval -1
+			# FastAPI emits root-relative slash redirects such as
+			# Location: /api/v1/datasets (and MCP calls the collection route
+			# with a trailing slash). Keep those redirects under /cognee so a
+			# client following one does not fall out of the proxied prefix.
+			header_down Location /api/ /cognee/api/
+			# The refresh cookie is scoped to /api/v1/auth by the backend.
+			# With /cognee stripped, the browser must see it under /cognee so
+			# same-origin UI refresh requests send it back.
+			header_down Set-Cookie Path=/api/v1/auth Path=/cognee/api/v1/auth
+		}
+	}
+
+	# The UI image is built with Next.js basePath=/cognee/ui, so the prefix
+	# must be passed through untouched (stripping it makes Next return 404).
+	@cognee_ui path /cognee/ui /cognee/ui/*
+	handle @cognee_ui {
+		reverse_proxy cognee-ui:3000 {
 			flush_interval -1
 		}
 	}

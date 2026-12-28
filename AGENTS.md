@@ -26,6 +26,7 @@ silently.
 14. [Change impact matrix](#14-change-impact-matrix)
 15. [Decision log](#15-decision-log)
 16. [Repository map](#16-repository-map)
+17. [Cognee shared research memory](#17-cognee-shared-research-memory)
 
 ## 1. Invariants and decisions
 
@@ -50,17 +51,23 @@ These are the current design constraints. Treat them as load-bearing.
    stack. The local ASR service (invariant 21) is a separate speech-recognition
    NIM, not a second chat generation engine.
 
-4. **No automatic failover.**
-   GoModel sends the local alias only to Basalt. If Basalt is stopped or still
-   loading, requests fail; GoModel does not silently fall back to another
-   provider. Basalt uses `max_retries: 0` and a disabled circuit breaker so a
-   stopped engine fails fast and a breaker cannot get stuck open.
+4. **One deliberate failover chain: `local-llm` → Hy4.1 flash.**
+   GoModel declares `local-llm` as a `strategy: failover` virtual model with
+   targets `basalt/<LOCAL_MODEL_ALIAS>` then `opencode-go/hy4-flash`, `timeout:
+   300` and `response_header_timeout: 300` per attempt, and
+   `session_affinity: false` so it returns to Basalt as soon as Basalt recovers.
+   Every client using `local-llm` — including Cognee through its restricted
+   managed key — can therefore send prompts and stored memory content to
+   OpenCode Go and incur cloud usage cost during a local outage or timeout.
+   `local-embeddings`, `local-asr`, and `local-tts` remain fail-fast; Basalt
+   uses `max_retries: 0` and a disabled circuit breaker so a stopped engine
+   fails fast locally and a breaker cannot get stuck open. See invariant 26.
 
 5. **The local chat alias and GoModel metadata move together.**
    GoModel exposes `basalt/<LOCAL_MODEL_ALIAS>` and the exact virtual
-   `<LOCAL_MODEL_ALIAS>`. The virtual model has a `1800` second timeout and a
-   `600` second response-header timeout so long agent/tool calls are not cut
-   short. The Basalt metadata advertises `context_window: 393216`, chat mode,
+   `<LOCAL_MODEL_ALIAS>` (now a failover virtual model with a `300` second
+   per-attempt timeout and `session_affinity: false`; see invariant 4).
+   The Basalt metadata advertises `context_window: 393216`, chat mode,
    display name `Mistral 5 Nano (Basalt)`, and vision/tools/structured-output/
    reasoning/prompt-caching capabilities.
 
@@ -124,12 +131,14 @@ These are the current design constraints. Treat them as load-bearing.
     and the tunnel-to-Caddy hop is plain HTTP inside the private Docker
     network.
 
-14. **`.env`, `.env.cloudflare`, and `.env.ngc` are never printed, committed,
-    or copied into documentation.**
-    All three are ignored by `.gitignore` and should be mode `600`. The tunnel
-    token stays in `.env.cloudflare` and the `NGC_API_KEY` in `.env.ngc`, never
-    in `.env`, because GoModel loads every variable from `.env` through
-    `env_file`.
+14. **`.env`, `.env.postgres`, `.env.cognee`, `.env.cloudflare`, and `.env.ngc`
+    are never printed, committed, or copied into documentation.**
+    All are ignored by `.gitignore` and should be mode `600`. The tunnel token
+    stays in `.env.cloudflare`, the NGC key in `.env.ngc`, the PostgreSQL
+    cluster admin password in `.env.postgres`, and Cognee's database/API/JWT/
+    GoModel-key secrets in `.env.cognee`, never in `.env`, because GoModel loads
+    every variable from `.env` through `env_file`. Commit only the matching
+    `.example` templates.
 
 15. **Request bodies for audio and embeddings are never persisted.**
     `logging.log_audio_bodies` and `logging.log_embedding_bodies` are pinned
@@ -182,9 +191,11 @@ These are the current design constraints. Treat them as load-bearing.
     managed tunnel token is read from `.env.cloudflare`. A public hostname
     routed to Caddy exposes all Caddy paths unless restricted: protect admin
     and Docling paths with Cloudflare Access/edge rules, set `DOCLING_API_KEY`
-    for public Docling, and block `/vllm/*` publicly. Caddy's `remote_ip` guard
-    sees the connector's Docker IP, not the public client's IP, so it is not a
-    public authentication gate.
+    for public Docling, and block `/vllm/*` and `/cognee/*` publicly. Caddy's
+    `remote_ip` guard sees the connector's Docker IP, not the public client's
+    IP, so it is not a public authentication gate. In particular, Cognee's
+    `/cognee` path is LAN-only memory even though it shares the catch-all site;
+    an API key does not replace blocking it at the edge.
 
 21. **Local ASR is the NVIDIA Speech NIM behind an OpenAI-compatible bridge.**
     `nemotron-nim` serves `nvidia/nemotron-3.5-asr-streaming-0.6b` with the
@@ -212,6 +223,119 @@ These are the current design constraints. Treat them as load-bearing.
     no failover; `logging.log_audio_bodies: false` keeps generated audio out of
     the GoModel request log.
 
+23. **PostgreSQL is one shared, application-agnostic server with per-application
+    isolation.**
+    `postgres` runs `pgvector/pgvector:1.0.0-pg17` pinned by digest, listens only
+    on `127.0.0.1:5432`, and persists `postgres_data`. It starts with only the
+    admin role and maintenance database; nothing is mounted into
+    `docker-entrypoint-initdb.d`, so the cluster has no default application
+    schema or extension. `scripts/postgres/provision-app.sh` is the reusable,
+    idempotent provisioner: it creates an application database owned by the
+    admin, a non-admin login role with a connection limit, a schema owned by
+    that role, pins `search_path` to that schema, revokes `CONNECT`/`CREATE` from
+    `PUBLIC`, revokes `CREATE` on the database and `public` schema from the app
+    role by default, and optionally installs `vector` inside the application's
+    own schema. Cognee's first tenant is `cognee_db` / `cognee_user` / relational
+    schema `cognee`, with role limit 24 and database limit 32 against
+    `max_connections=100`. Because Cognee's per-dataset PostgreSQL handlers
+    create `ds_<dataset_id>` schemas inside `cognee_db`, Cognee receives
+    `APP_ALLOW_CREATE_SCHEMA=1` (CREATE on `cognee_db` **only** — it still cannot
+    create databases or roles), `APP_SEARCH_PATH="cognee, public"`, and
+    `APP_VECTOR_SCHEMA=public`: its shared `vector` extension lives in `public`
+    with `USAGE` (never `CREATE`) so the per-dataset handlers can resolve
+    `halfvec`, while **no Cognee tables are ever created in `public`**. Future
+    applications use the defaults (vector in their own schema, no CREATE on the
+    database) instead of writing into `cognee_db` or `public`. Do not run any
+    backend as the admin role or put application credentials in `.env`.
+
+24. **Cognee runs as a backend plus a same-origin UI on the server; MCP stays local.**
+    `cognee/cognee:1.6.19` (pinned by digest) is the only Cognee backend
+    container, and `cognee-ui` serves the official 1.6.19 frontend rebuilt with
+    `basePath=/cognee/ui` (`docker/cognee-ui/Dockerfile`). Neither publishes a
+    host port, and there is no `cognee-mcp` service. Caddy exposes
+    `http://<host>/cognee/api/v1/*`, `/cognee/health`, and `/cognee/ui`,
+    stripping `/cognee` before `cognee:8000`, rewriting root-relative `/api/`
+    `Location` redirects and the `auth_token_refresh` `Set-Cookie` path back
+    under `/cognee`, and passing `/cognee/ui` through untouched so Next.js's
+    `basePath` matches. No new hostname or DNS record is required. MCP is never
+    hosted on the server: OpenCode launches `uvx --from cognee-mcp==1.0.1
+    cognee-mcp` as a local stdio server in API mode with
+    `COGNEE_BASE_URL=http://<host>/cognee`, an API key,
+    `COGNEE_API_AUTH_SCHEME=x-api-key`, and OpenCode MCP
+    `protocol: "2026-07-28"`. Only the backend owns Alembic/data migrations and
+    database credentials; the UI and MCP have no DB connection. Canonical Caddy
+    path `/cognee` is the only client entry. Caddy does not depend on Cognee or
+    Cognee UI health, so either outage cannot block the inference stack.
+
+25. **Cognee uses PostgreSQL for every store, with real dataset isolation,
+    one shared authenticated account, and no Markdown archive.**
+    The backend env (`.env.cognee`, mode 600) sets relational Postgres,
+    `VECTOR_DB_PROVIDER=pgvector` +
+    `VECTOR_DATASET_DATABASE_HANDLER=pgvector_shared`,
+    `GRAPH_DATABASE_PROVIDER=postgres_demo` +
+    `GRAPH_DATASET_DATABASE_HANDLER=postgres_graph_shared`,
+    `CACHE_BACKEND=postgres`, and explicit provider credentials pointing at
+    `cognee_db`/`cognee_user`. Relational/auth tables stay in schema `cognee`,
+    and each dataset gets its own `ds_<dataset_id>` schema for vector and graph
+    tables inside `cognee_db`. **`ENABLE_BACKEND_ACCESS_CONTROL=true` is required**
+    in Cognee 1.6.19 for dataset-scoped vector search: with it off, Cognee runs
+    search without dataset context and one dataset's `recall` can return another
+    dataset's chunks. All datasets are owned by the one default user, so
+    agents still recall across projects by omitting `dataset_ids`; authentication
+    remains required (`REQUIRE_AUTHENTICATION=true`) with API keys/login.
+    Postgres graph is a demo adapter: graph writes are serialized behind an
+    advisory lock, reads are concurrent, and Cypher / `NATURAL_LANGUAGE` searches
+    are unsupported; this is accepted for the solo workload, and Neo4j would be
+    required to lift it. `cognee_data` holds raw uploaded bytes/derived text and
+    `cognee_system` holds runtime state; there is no separate Markdown archive.
+    Backups are `pg_dump` of `cognee_db` plus the `cognee_data` volume
+    (`scripts/cognee/backup.sh`), restored with `scripts/cognee/restore.sh`.
+    Losing `cognee_data` loses stored source text; losing the dump loses
+    graph/vector/metadata.
+
+26. **Cognee's LLM and embeddings go through GoModel with a restricted managed
+    key.**
+    Cognee uses `LLM_MODEL=openai/local-llm` (the exact virtual alias
+    `local-llm`, which GoModel redirects to `basalt/<LOCAL_MODEL_ALIAS>`) and
+    reaches GoModel at `http://gomodel:8080/gomodel/v1` with a managed key
+    (`cognee-backend`) allowlisted only for `local-llm` and
+    `llama-cpp/qwen3-embedding-4b`; do not use the GoModel master key or widen
+    the key to `*` as a shortcut. Because `local-llm` is a failover virtual
+    model (invariant 4), GoModel covers its `opencode-go/hy4-flash` target for
+    this key too: when Basalt fails or exceeds 300 seconds, Cognee extraction
+    and completion searches may send stored memory content to OpenCode Go and
+    incur usage cost. Cognee's own `FALLBACK_MODEL` only handles content-policy
+    refusals, not outages; failover lives in GoModel. Embeddings use
+    `EMBEDDING_PROVIDER=openai_compatible` against the same GoModel URL, model
+    `llama-cpp/qwen3-embedding-4b`, full `2560` dimensions, chunk cap `4096`,
+    and batch size 8; `openai_compatible` never sends an unsupported
+    `dimensions` parameter and costs no per-token embedding fees.
+
+27. **Shared research memory is dataset-scoped, attributed, and stored without
+    workspace Markdown files.**
+    The local `cognee-memory` MCP (server name in OpenCode) is the agent
+    interface; global instructions are symlinked from
+    `config/opencode/AGENTS.md` to `~/.config/opencode/AGENTS.md`, and the
+    local OpenCode config launches the pinned stdio MCP in a fixed `cwd` so a
+    project `.env` cannot be loaded by Cognee and override credentials. Agents
+    recall **without `dataset_ids`** before research/parsing to search every
+    dataset, then optionally scope to a project dataset. Datasets are named
+    `project-<repo-slug>` (lowercase letters, digits, hyphens), with `general`
+    for non-project work. Parsed documents use Docling first and are stored
+    directly in Cognee with attribution lines `Agent:`, `Source:`, and
+    `Source-SHA256:`; no `.md` intermediate or archive is written to the
+    workspace. MCP `remember` handles notes and small extracts (dataset UUID
+    from `list_datasets`/`create_dataset`, NodeSets such as `project-<slug>`
+    and `kind-decision`, no `session_id` for permanent memory, and
+    `self_improvement=false` for routine notes). Long `remember` calls should
+    pass `background: true` and poll `cognify_status`, since local extraction
+    can outlast an interactive MCP tool window. Larger documents use
+    `scripts/cognee/ingest.py`, which keeps the Markdown in memory, calls
+    Docling's async endpoint, then Cognee `add` + synchronous `cognify`.
+    Current MCP `recall` scopes by `dataset_ids`, not `node_name`/NodeSets; the
+    HTTP search API still supports NodeSet filtering, and NodeSet tags are
+    retained on stored chunks. Never store secrets in memory.
+
 ## 2. Architecture and routing
 
 ```text
@@ -227,7 +351,18 @@ OpenCode / Claude Code ─► Caddy :80 ──► /gomodel ─┴► GoModel ─
                                                               └─► asr-bridge :8000 ─► nemotron-nim :50051 (gRPC, internal)
 curl / API client ──────► Caddy :80 ──► /vllm    external ops server (optional)
 curl / Browser ─────────► Caddy :80 ──► /docling  Docling Serve
+OpenCode/uvx MCP ───────► Caddy :80 ──► /cognee/api/v1/* ─► cognee:8000 ─┬─► postgres:5432 (cognee_db/cognee + ds_*)
+ingest helper ──────────► Caddy :80 ──► /cognee/api/v1/*                 └─► GoModel (local-llm, local embeddings)
+Browser ───────────────► Caddy :80 ──► /cognee/ui ──────► cognee-ui:3000
 ```
+
+The Cognee backend and its same-origin UI are the only Cognee server
+containers; MCP runs on the developer machine as a local stdio process
+(`uvx cognee-mcp`) pointed at Caddy `/cognee`. The backend calls GoModel for
+embeddings and for the `local-llm` chat model; the UI calls the backend
+same-origin at `http://<host>/cognee`. There is no Markdown archive: Docling
+output goes straight into Cognee, and backups cover `cognee_db` plus the
+`cognee_data` volume. See [section 17](#17-cognee-shared-research-memory).
 
 Caddy joins both the default Compose network and the private `tunnel` network;
 `cloudflared` joins only `tunnel`. Caddy's `tunnel` membership also carries the
@@ -247,11 +382,21 @@ Caddy routes by path on port `80`:
 | `/basalt/*` | Basalt | Dashboard, assets, health, and key-protected read-only data endpoints; prefix stripped |
 | `/vllm` and `/vllm/*` | external ops server | Operations only; prefix stripped; bypasses GoModel; no bundled service |
 | `/docling/*` | Docling Serve | API, docs, and playground UI; prefix stripped |
+| `/cognee/api/v1/*`, `/cognee/health` | Cognee backend | Backend API and health only; prefix stripped; `/api/` redirect locations and `auth_token_refresh` `Set-Cookie` path rewritten under `/cognee`; no Swagger |
+| `/cognee/ui`, `/cognee/ui/*` | `cognee-ui` | Same-origin Cognee UI (Next.js `basePath=/cognee/ui`); prefix passed through untouched; no host port |
 | `/caddy/healthz` | Caddy | Edge liveness |
 
 Path rules:
 
-- The root has no UI. Use `/gomodel/admin/dashboard` or `/basalt/`.
+- The root has no UI. Use `/gomodel/admin/dashboard`, `/basalt/`, or
+  `/cognee/ui`.
+- `/cognee` exposes the Cognee backend API, health, and UI for LAN/agent
+  clients. There is no MCP path or published Cognee host port. The path shares
+  the catch-all site, so block `/cognee/*` at Cloudflare edge; Caddy's LAN
+  guard cannot distinguish tunnel traffic from LAN traffic.
+- `/cognee/api/v1/*` responses with a root-relative `Location: /api/...` (for
+  example FastAPI's trailing-slash redirect on dataset collection) are rewritten
+  to `/cognee/api/...` so clients such as MCP never leave the prefix.
 - GoModel runs with `BASE_PATH=/gomodel`. Its API, health, assets, and
   dashboard live under `/gomodel/*`. Caddy rewrites `/v1/*` to `/gomodel/v1/*`
   so stock OpenAI clients work at `http://<host>/v1`.
@@ -288,6 +433,10 @@ Network exposure:
 | `asr-bridge` | none | GoModel `/v1/audio/transcriptions` and `/v1/realtime` only |
 | `tts-bridge` | none | GoModel `/v1/audio/speech` and `/v1/audio/voices` only |
 | Docling | none | Caddy `/docling/*` |
+| `postgres` | `127.0.0.1:5432` only | Shared cluster; per-app DB/role/schema; Cognee uses `cognee_db`/`cognee_user`/`cognee` |
+| `cognee` | none | Caddy `/cognee/api/v1/*` and `/cognee/health` only; no published host port |
+| `cognee-ui` | none | Caddy `/cognee/ui` only; no published host port; no DB credentials |
+| Cognee MCP (dev machine) | none on server | Local `uvx` stdio pointed at `http://<host>/cognee` |
 | external `/vllm` server | host port `8000` if run separately | Operations only; never the client path |
 
 ### Host requirements
@@ -299,7 +448,11 @@ Network exposure:
 - Docker Engine 20.10+ with Compose v2; the file uses `host-gateway` and GPU
   device reservations.
 - Port `80` free. Port `443` is intentionally unpublished and must stay closed.
-- Loopback port `8080` for the GoModel fallback.
+- Loopback port `8080` for the GoModel fallback and `5432` for PostgreSQL.
+  Cognee publishes no host port; Caddy is the only server entry point.
+- `.env.postgres` and `.env.cognee` exist (mode `600`) in addition to `.env`;
+  Compose refuses to load the stack without them. Create them from
+  `.env.postgres.example` and `.env.cognee.example`.
 - About 55.15 GiB for the Mistral 5 Nano `.basalt` pack, 2.7 GiB for the
   embedding GGUF, ~3 GiB for the NIM's cached `type=multi,batch_size=32` INT8
   model profile, and space for images, Python wheels, and build caches.
@@ -313,7 +466,8 @@ Network exposure:
 - An NVIDIA AI Enterprise (NVAIE) license and `NGC_API_KEY` for the Speech NIM,
   stored only in `.env.ngc` (mode `600`).
 - Docling GPU conversions need an NVIDIA driver `>= 580` (CUDA 13 image).
-- An OpenCode Go key is optional for a local-only setup.
+- An `OC_API_KEY` in your interactive shell (`~/.bashrc`) is optional but
+  required for the `local-llm` cloud failover leg to `opencode-go/hy4-flash`.
 - For remote access: a Cloudflare-managed domain/zone and a remotely-managed
   Cloudflare Tunnel token in `.env.cloudflare`. Outbound TCP/UDP `7844` to
   Cloudflare is required if the host firewall restricts egress.
@@ -330,6 +484,9 @@ Network exposure:
 | GoModel Anthropic-compatible | `http://<host>/gomodel` | No `/v1`; clients append `/v1/messages`. |
 | GoModel dashboard | `http://<host>/gomodel/admin/dashboard` | Sign in with the master key. |
 | GoModel health | `http://<host>/gomodel/health` | `/gomodel/healthz` is an alias. |
+| Cognee backend API | `http://<host>/cognee` | Base URL for MCP and ingestion; REST under `/cognee/api/v1/*`; health at `/cognee/health`. No docs/Swagger under this prefix. |
+| Cognee UI | `http://<host>/cognee/ui` | Same-origin UI built with `basePath=/cognee/ui`; sign in with `DEFAULT_USER_EMAIL` / `DEFAULT_USER_PASSWORD`. No host port. |
+| Local Cognee MCP | OpenCode server `cognee-memory` | Local `uvx --from cognee-mcp==1.0.1 cognee-mcp` over stdio, `protocol: "2026-07-28"`, `COGNEE_BASE_URL=http://<host>/cognee`, API key via `COGNEE_API_KEY`, scheme `x-api-key`. |
 | Local chat via GoModel | `http://<host>/v1` | Use `local-llm`. |
 | Local embeddings via GoModel | `http://<host>/v1/embeddings` | Use `local-embeddings` (or `llama-cpp/qwen3-embedding-4b`). |
 | Local ASR batch via GoModel | `http://<host>/v1/audio/transcriptions` | Use `local-asr` (or `nemotron-nim/nemotron-3.5-asr-streaming-0.6b`). `json`, `text`, `verbose_json` (word timestamps), and `stream=true` SSE. |
@@ -355,7 +512,12 @@ Network exposure:
 | `.env.example` | Documented template and defaults | Safe to commit. Keep comments aligned with runtime behavior. |
 | `.env.cloudflare` | Cloudflare Tunnel token | Never commit; mode `600`. Separate from `.env` so GoModel's `env_file` does not receive it. Only `cloudflared` reads it via `env_file`. Template: `.env.cloudflare.example`. |
 | `.env.ngc` | `NGC_API_KEY` for the Speech NIM | Never commit; mode `600`. Separate from `.env` so GoModel's `env_file` does not receive the NVIDIA credential. Only `nemotron-nim` reads it via `env_file`. |
-| `docker-compose.yml` | Service wiring, ports, mounts, health checks, Basalt/embedding/NIM defaults | Comments explain the memory and safety constraints. |
+| `.env.postgres` | PostgreSQL cluster admin password (`POSTGRES_PASSWORD`) | Never commit; mode `600`. Template: `.env.postgres.example`. Read only by `postgres` and the one-shot provisioning jobs; never passed to GoModel or application containers. |
+| `.env.cognee` | Cognee backend config and secrets (DB password, initial login password, JWT secrets, GoModel managed key, model/store settings) | Never commit; mode `600`. Template: `.env.cognee.example`. Read by `cognee` and `cognee-db-init`; never passed to GoModel. `DB_PASSWORD`, `VECTOR_DB_PASSWORD`, and `GRAPH_DATABASE_PASSWORD` must match. |
+| `config/opencode/opencode.jsonc.example` + `AGENTS.md` | Local OpenCode MCP server template and global memory rules | Installed on the dev machine (`~/.config/opencode/opencode.jsonc`, and `AGENTS.md` symlinked); MCP is local `uvx` stdio, not a server container. |
+| `scripts/postgres/provision-app.sh` | Reusable per-application Postgres provisioning | Idempotent; invoked by `cognee-db-init`; future apps pass their own `APP_*` values. |
+| `scripts/cognee/ingest.py`, `backup.sh`, `restore.sh` | Local document ingestion, Cognee backup, destructive restore | No Markdown archive; backup = `pg_dump` + `cognee_data` volume. |
+| `docker-compose.yml` | Service wiring, ports, mounts, health checks, Basalt/embedding/NIM/defaults, shared Postgres, Cognee backend | Comments explain the memory and safety constraints. |
 | `config/gomodel/config.yaml` | Provider model allowlists and metadata, virtual redirect, logging policies | Mounted read-only. Environment variables generally win, but an env `<PROVIDER>_MODELS` list replaces the YAML list and drops metadata. |
 | `config/caddy/Caddyfile` | Edge routing and LAN allowlist | Mounted read-only. |
 | `docker/*/Dockerfile` and `docker/*/entrypoint.sh` | Pinned builds, validation, command shape | The pins are part of the reproducibility story. |
@@ -370,8 +532,11 @@ Precedence rules that matter:
   intentionally not passed from Compose. Setting one would shadow the YAML
   allowlist and drop its metadata. Remove stale `VLLM_*`, `LOCAL_ENGINE`, and
   legacy Basalt fork variables from an existing `.env`.
-- `OPENCODE_API_KEY` is mapped by Compose to `OPENCODE_GO_API_KEY`, with a
-  fallback to an existing `OPENCODE_GO_API_KEY` name for older `.env` files.
+- `OC_API_KEY` exported by the operator's interactive shell (for example from
+  `~/.bashrc`) is preferred and mapped by Compose to `OPENCODE_GO_API_KEY`;
+  run `source ~/.bashrc` before `docker compose up -d --force-recreate gomodel`
+  so the container receives it. `OPENCODE_API_KEY` / `OPENCODE_GO_API_KEY` in
+  `.env` remain optional fallbacks for older setups.
 - `BASALT_MODEL_ALIAS` defaults to `LOCAL_MODEL_ALIAS`. Keep both names
   identical (`local-llm` by default).
 - A non-empty `BASALT_API_KEY` is required for GoModel to declare the Basalt
@@ -382,16 +547,37 @@ Precedence rules that matter:
 - `BASALT_MODEL_HOST_DIR` is mounted read-only at `/models`; the wrapper image
   contains no model file. `EMBED_MODEL_HOST_DIR` is likewise read-only at
   `/models` for `qwen-embed`.
+- `.env.postgres` and `.env.cognee` are separate from `.env` on purpose: GoModel
+  receives every variable from `.env` through `env_file`. Do not move database
+  passwords, Cognee login/JWT secrets, or the Cognee-managed GoModel key into
+  `.env`. `.env.cognee` is read by the backend and the one-shot init job only;
+  `.env.postgres` by Postgres and the init job only.
+- Cognee's `DB_PASSWORD` is duplicated as `VECTOR_DB_PASSWORD` and
+  `GRAPH_DATABASE_PASSWORD` in `.env.cognee` so each store is explicitly
+  configured; all three values must match. The role's `search_path` is managed
+  by the provisioner, not by `.env.cognee`.
+- `docker compose up -d` fails early if `.env.postgres` or `.env.cognee` is
+  missing because every Compose command loads service `env_file` entries. Create
+  both from their templates first; see the Cognee section for generation
+  commands.
 
 Restart vs recreate:
 
 - `docker compose restart <service>` restarts the process but does not reload
-  `.env` or `.env.cloudflare`. Prefer recreate for any config change.
+  `.env` files. Prefer recreate for any config change.
 - `docker compose up -d --force-recreate <service>` recreates the container and
   picks up environment and mounted config changes.
+- Changing `.env.postgres` requires recreating `postgres` (or recreating the
+  cluster only when rotating its admin password deliberately); changing
+  `.env.cognee` requires recreating `cognee`. Re-run the provisioner with
+  `docker compose run --rm cognee-db-init` after changing `DB_PASSWORD`; it
+  resets the role password from `.env.cognee` and reapplies grants/limits.
+- Changing `scripts/postgres/provision-app.sh`, `APP_*`, or the provisioning job
+  requires `docker compose run --rm cognee-db-init`; its output is idempotent.
 - Changing `config/gomodel/config.yaml` provider contents, model metadata, or
-  local route aliases requires recreating `gomodel`. Changing environment or
-  virtual-model sources requires a recreate.
+  local route aliases requires recreating `gomodel`. Removing the managed
+  GoModel key allowlist entry for `local-llm` or
+  `llama-cpp/qwen3-embedding-4b` breaks Cognee ingestion/search.
 - Changing `BASALT_MAX_CONTEXT`, `BASALT_MAX_RUNNING`, `BASALT_KV`,
   `BASALT_MODEL_FILE`, `BASALT_PROMPT_CACHE`, or another `BASALT_*` value
   requires recreating `basalt`. Changing the Basalt context also requires
@@ -419,8 +605,8 @@ OPENCODE_API_KEY='sk-example#value'
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `OPENCODE_API_KEY` | For cloud | OpenCode key. Compose maps it to `OPENCODE_GO_API_KEY`. Blank disables cloud chat and cloud embeddings. Existing `OPENCODE_GO_API_KEY` files still work through a Compose fallback. |
-| `OPENCODE_GO_MESSAGES_MODELS` | No | Comma-separated IDs served only on the Anthropic-native `/messages` route. Default `qwen3.7-max,qwen3.8-flash,qwen4-max,qwen3.8-max`. |
+| `OC_API_KEY` (shell / `~/.bashrc`) | For cloud failover | Preferred OpenCode Go key, exported in the operator's shell and mapped by Compose to `OPENCODE_GO_API_KEY` when recreating `gomodel`. Never store it in `.env`. Optional `OPENCODE_API_KEY` / `OPENCODE_GO_API_KEY` in `.env` remain as fallbacks; blank disables the cloud failover leg. |
+| `OPENCODE_GO_MESSAGES_MODELS` | No | Optional comma-separated IDs served only on the Anthropic-native `/messages` route. Empty by default; the cloud allowlist is `deepseek-v4.1-flash` and `hy4-flash`. |
 | `OPENCODE_GO_BASE_URL` | No | Default `https://opencode.ai/zen/go/v1`. |
 
 The cloud allowlist, names, context limits, and prices live in
@@ -522,12 +708,48 @@ requirement in v0.10.0, and `BASALT_KV=q4_0` is not valid for Mistral 5.
 |---|---|---|
 | `GOMODEL_MASTER_KEY` | Yes | Long random client/dashboard master key. |
 | `GOMODEL_PORT` | No | Loopback-only fallback port. Default `8080`. |
-| `CADDY_BIND_ADDR` | No | Host interface for port `80`. Default `0.0.0.0`; set a LAN IP for defense in depth. |
+| `CADDY_BIND_ADDR` | No | Host interface for published port `80`. Default `0.0.0.0`; narrowing to one LAN IP breaks `127.0.0.1` verification, secondary LAN IPs, and IPv6 resolution of this multi-homed host, so keep `0.0.0.0` unless all clients use that address. |
 | `CADDY_HTTP_PORT` | No | Host port for the edge. Default `80`. |
 | `CADDY_ALLOWED_NETWORKS` | No | Space-separated CIDRs Caddy accepts. Default loopback, Docker bridge, RFC1918, and IPv6 private/link-local. Add `100.64.0.0/10` for CGNAT tunnels. |
 | `CADDY_VLLM_UPSTREAM` | No | External operations-only upstream for `/vllm/*`. Default `host.docker.internal:8000`. There is no bundled vLLM service. |
 | `LOG_FORMAT` | No | `text` (default) or `json`. |
 | `TZ` | No | Container timezone. Default `UTC`. |
+| `POSTGRES_PORT` | No | Loopback host port for shared PostgreSQL. Default `5432`. |
+| `GOMODEL_IMAGE`, `POSTGRES_IMAGE`, `COGNEE_IMAGE`, `COGNEE_UI_IMAGE` | No | Optional image overrides; defaults pin the multi-arch digests of `enterpilot/gomodel`, `pgvector/pgvector:1.0.0-pg17`, and `cognee/cognee:1.6.19`; `COGNEE_UI_IMAGE` defaults to the locally built `localme/cognee-ui:1.6.19`. |
+| `COGNEE_UI_BACKEND_URL` | No | Browser-reachable backend base URL injected into `cognee-ui` (`COGNEE_BACKEND_URL`). Default `http://barsana/cognee`; must share the UI's origin for cookie auth. |
+
+#### PostgreSQL and Cognee
+
+Secrets for these services are deliberately **not** in `.env` (GoModel reads
+all of `.env`). `.env.postgres` (mode `600`, template `.env.postgres.example`)
+contains only `POSTGRES_PASSWORD` for the cluster admin. `.env.cognee` (mode
+`600`, template `.env.cognee.example`) is read only by `cognee` and
+`cognee-db-init`; its main variables:
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `DB_PASSWORD` | Yes | Password for `cognee_user`; generate with `openssl rand -hex 32`. Duplicate as `VECTOR_DB_PASSWORD` and `GRAPH_DATABASE_PASSWORD` in the same file. |
+| `DEFAULT_USER_PASSWORD` | Yes | Initial password for `DEFAULT_USER_EMAIL` (`cognee@localme.example.com`); used once to create the loginable default user. |
+| `FASTAPI_USERS_JWT_SECRET`, `FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET`, `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET` | Recommended | Stable auth secrets so login/API-key sessions survive backend restarts. |
+| `LLM_API_KEY`, `EMBEDDING_API_KEY` | Yes | The same GoModel managed key (`cognee-backend`), allowlisted only for `local-llm` and `llama-cpp/qwen3-embedding-4b`. Never the GoModel master key. |
+| `DB_PROVIDER`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USERNAME`, `VECTOR_DB_*`, `GRAPH_DATABASE_*` | Yes | All point at `postgres:5432`, `cognee_db`, `cognee_user`; `VECTOR_DB_PROVIDER=pgvector`, `VECTOR_DATASET_DATABASE_HANDLER=pgvector_shared`; `GRAPH_DATABASE_PROVIDER=postgres_demo`, `GRAPH_DATASET_DATABASE_HANDLER=postgres_graph_shared`; `CACHE_BACKEND=postgres`. Explicit connections avoid implicit fallback warnings. |
+| `ENABLE_BACKEND_ACCESS_CONTROL`, `REQUIRE_AUTHENTICATION` | Yes | `true` / `true`: per-dataset context isolation with one shared default user; authentication required for API/UI/MCP. Do **not** turn access control off: Cognee 1.6.19 then skips dataset context and dataset-scoped vector searches leak across projects. |
+| `AUTH_TOKEN_COOKIE_SECURE` | Yes for HTTP LAN | `false` so the same-origin UI login/refresh cookies work over plain HTTP port `80`. |
+| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_ENDPOINT`, `LLM_MAX_CONCURRENT_REQUESTS` | Yes | `custom`, `openai/local-llm`, `http://gomodel:8080/gomodel/v1`, `2`. |
+| `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_ENDPOINT`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_MAX_COMPLETION_TOKENS`, `EMBEDDING_ENCODING_FORMAT`, `EMBEDDING_BATCH_SIZE` | Yes | `openai_compatible`, `llama-cpp/qwen3-embedding-4b`, `http://gomodel:8080/gomodel/v1`, `2560`, `4096`, `float`, `8`. |
+| `POOL_ARGS`, `VECTOR_POOL_ARGS` | Yes | Bounded pools matching `cognee_user`'s connection limit 24 and database limit 32. |
+
+One-shot provisioning (`cognee-db-init`) takes `APP_NAME`, `APP_DB`, `APP_ROLE`,
+`APP_SCHEMA`, `APP_VECTOR`, `APP_VECTOR_SCHEMA`, `APP_SEARCH_PATH`,
+`APP_ALLOW_CREATE_SCHEMA`, `APP_ROLE_CONNECTION_LIMIT`, and
+`APP_DB_CONNECTION_LIMIT`; the script accepts `APP_PASSWORD` or falls back to
+`DB_PASSWORD`. Cognee's job sets `APP_VECTOR_SCHEMA=public`,
+`APP_SEARCH_PATH="cognee, public"`, and `APP_ALLOW_CREATE_SCHEMA=1` so
+`pgvector_shared` can create `ds_<dataset_id>` schemas and resolve `halfvec`
+from the shared extension in `public` (USAGE only, no CREATE). Future
+applications run the same image/script with their own values and the strict
+defaults (vector in their own schema, no CREATE on the database) and never
+share `cognee`'s role or schema.
 
 No `VLLM_BASE_URL`, `VLLM_MODEL`, `VLLM_API_KEY`, `VLLM_IMAGE`, `VLLM_HF_CACHE`,
 `VLLM_UID`, `VLLM_GID`, `VLLM_MODELS`, `VLLM_MODELS_MODE`, or
@@ -625,25 +847,42 @@ Allowlist behavior:
 
 Resilience behavior:
 
+- `local-llm` is the one `strategy: failover` virtual model:
+  `basalt/<LOCAL_MODEL_ALIAS>` → `opencode-go/hy4-flash`, `timeout: 300` and
+  `response_header_timeout: 300` per attempt, `session_affinity: false`.
+  Basalt is always preferred when available; on a retryable error or a 300s
+  attempt timeout, GoModel retries against Hy4.1 flash and returns to Basalt
+  once it recovers. This affects every `local-llm` client, including Cognee.
 - Basalt, `llama-cpp`, and `nemotron-nim` use `max_retries: 0` and a disabled
   circuit breaker.
-  A stopped engine should fail fast, not retry into the same outage; a breaker
-  left open by a restart must not block the next engine start.
+  A stopped engine should fail fast locally, not retry into the same outage; a
+  breaker left open by a restart must not block the next engine start.
 - `/v1/messages` (Anthropic-compatible) translates into the selected
   OpenAI-compatible provider. It is not another upstream provider.
 
-Current cloud chat allowlist:
+The Cognee backend uses a dedicated GoModel managed key named `cognee-backend`
+with `allowed_models: ["local-llm", "llama-cpp/qwen3-embedding-4b"]` (GoModel
+allows the exact virtual alias `local-llm` by name and covers both its Basalt
+and `opencode-go/hy4-flash` failover targets). Create or rotate it through
+`POST /gomodel/admin/auth-keys`; never
+reuse the master key. The key is stored only in `.env.cognee` as both
+`LLM_API_KEY` and `EMBEDDING_API_KEY`.
 
-`deepseek-v4-pro`, `deepseek-v4.1-flash`, `glm-5.3-flash`, `glm-5.4`,
-`mimo-v2.6-flash`, `mimo-v2.6-pro`, `muse-ember-1.1-free`, `qwen3.8-flash`,
-`subq-savant-1.4-free`, `qwen4-max`, `qwen3.8-max`.
+Current cloud chat allowlist (explicit, two models):
+
+`deepseek-v4.1-flash` (DeepSeek V4.1 Flash 1214) and `hy4-flash`
+(Hy4.1 flash). Do not switch the `opencode-go` provider to `merge` or
+`fallback`; the allowlist is intentionally narrow.
 
 Cloud embedding: `opencode-embed/qwen3-embedding-8b`.
 
 Local catalog: `llama-cpp/qwen3-embedding-4b`, `basalt/local-llm`,
 `nemotron-nim/nemotron-3.5-asr-streaming-0.6b`,
-`qwen3-tts/qwen3-tts-0.6b-customvoice`, and the exact `local-embeddings`,
-`local-llm`, `local-asr`, and `local-tts` virtual aliases.
+`qwen3-tts/qwen3-tts-0.6b-customvoice`, the exact `local-embeddings`,
+`local-llm`, `local-asr`, and `local-tts` virtual aliases. `local-llm` is a
+failover virtual model (`basalt/local-llm` → `opencode-go/hy4-flash`, 300s per
+attempt, `session_affinity: false`); Cognee uses the same alias as every other
+client.
 
 ### Cloud pricing
 
@@ -654,22 +893,13 @@ weekdays 01:00-04:00 and 06:00-10:00 UTC.
 
 | Model | Input | Cached input | Output |
 |---|---:|---:|---:|
-| `deepseek-v4-pro` | 0.66 / 1.32 | 0.022 / 0.044 | 1.98 / 3.96 |
 | `deepseek-v4.1-flash` | 0.15 / 0.30 | 0.003 / 0.006 | 0.60 / 1.20 |
-| `glm-5.3-flash` | 0.15 | 0.03 | 0.50 |
-| `glm-5.4` | 1.40 | 0.26 | 4.40 |
-| `mimo-v2.6-flash` | 0.14 | 0.0028 | 0.28 |
-| `mimo-v2.6-pro` | 0.435 | 0.003625 | 0.87 |
-| `muse-ember-1.1-free` | 0 | 0 | 0 |
-| `qwen3.8-flash` | 0.15 | 0.016 | 0.47 |
-| `subq-savant-1.4-free` | 0 | 0 | 0 |
-| `qwen4-max` | 1.50 | 0.075 | 4.50 |
-| `qwen3.8-max` | 2.00 | 0.25 | 6.00 |
+| `hy4-flash` | 0.07 | 0.003 | 0.281 |
 | `qwen3-embedding-8b` | 0.01 | - | 0 |
 
-Cache writes: `qwen3.8-flash` 0.20; `qwen4-max` 1.875 (5m) / 3 (1h);
-`qwen3.8-max` 2.50. Free models are promotional and may change or be restricted
-without notice.
+`hy4-flash` is the upstream ID for the model displayed as **Hy4.1 flash**
+(canonical `tencent/hy4-flash`). Its cloud chat ID through GoModel is
+`opencode-go/hy4-flash`.
 
 GoModel still calls the upstream `/models` endpoint to enrich configured
 entries. That call can fail with HTTP `403 Workspace access denied`; the YAML
@@ -1215,6 +1445,9 @@ Public tunnel traffic uses HTTPS to Cloudflare and plain HTTP from
   (`host.docker.internal:8000` by default). This is an operations escape hatch
   with no bundled service.
 - `/docling/*` strips the prefix and proxies to Docling Serve.
+- `/cognee/api/v1/*` and `/cognee/health` strip `/cognee` and proxy to the
+  Cognee backend; `Location: /api/...` response headers are rewritten to
+  `/cognee/api/...`. No UI, Swagger, or MCP route is exposed.
 - `/caddy/healthz` returns `ok`.
 
 The LAN guard uses `remote_ip` plus `abort`, ordered before route handlers via
@@ -1238,14 +1471,23 @@ remote address; use Cloudflare Access/rules for public-client identity.
 - **The master key is powerful.** It can access the admin API and all models.
   Use managed keys from the dashboard for clients and rotate the master key if
   it is exposed.
+- **`local-llm` can fall over to the cloud.** A local outage or a 300-second
+  attempt timeout sends prompts — including Cognee memory extraction — to
+  `opencode-go/hy4-flash`, so content leaves the machine and incurs usage cost.
+  `OC_API_KEY` lives only in the operator's shell (`~/.bashrc`) and is passed to
+  `gomodel` at container creation; never put it in `.env` (which GoModel loads
+  into every container via `env_file`). Recreate `gomodel` from an interactive
+  shell after changing the key.
 - **The edge is LAN-gated; public access needs Cloudflare protection.** Caddy
   accepts loopback, Docker bridge, RFC1918, and IPv6 private/link-local sources.
   Compose cannot enforce source-CIDR rules, so do not remove
   `CADDY_ALLOWED_NETWORKS` and expect the port mapping to do it. For stronger
   LAN isolation, bind `CADDY_BIND_ADDR` to a specific LAN IP instead of
-  `0.0.0.0`. Tunnel traffic arrives from cloudflared's Docker IP and passes the
+  `0.0.0.0` only if loopback verification, all LAN IPs, and IPv6 clients of
+  `barsana` use that address (on this multi-homed host `0.0.0.0` is safer).
+  Tunnel traffic arrives from cloudflared's Docker IP and passes the
   guard; use Cloudflare Access/edge rules for public authentication and protect
-  `/gomodel`, `/basalt`, and `/docling` paths. Block `/vllm/*` publicly.
+  `/gomodel`, `/basalt`, and `/docling` paths. Block `/vllm/*` and `/cognee/*` publicly.
 - **Cloudflare Tunnel is outbound-only and Caddy-only.** `cloudflared` joins
   only the private `tunnel` network with Caddy, has no host ports, and its
   published route must target `http://caddy:80`. Do not attach cloudflared to
@@ -1258,10 +1500,22 @@ remote address; use Cloudflare Access/rules for public-client identity.
   shell command. Anyone with the token can run a connector for the tunnel.
   Rotate a compromised token in Cloudflare and disconnect existing replicas
   before updating `.env.cloudflare` and recreating `cloudflared`.
-- **`/vllm/*` bypasses GoModel.** There is no bundled vLLM service and no
-  vLLM key in `.env.example`. If an external server listens on host port
-  `8000`, keep it behind a host firewall or trusted network and never expose
-  `/vllm/*` through the Cloudflare Tunnel.
+- **`/vllm/*` bypasses GoModel, and `/cognee/*` bypasses GoModel's model
+  allowlists.**
+  There is no bundled vLLM service and no vLLM key in `.env.example`. If an
+  external server listens on host port `8000`, keep it behind a host firewall
+  or trusted network and never expose `/vllm/*` through the Cloudflare Tunnel.
+  Cognee's API is protected by its own login/API keys, not GoModel keys, and
+  lives on the same catch-all Caddy site, so block `/cognee/*` at the
+  Cloudflare edge (or route no public hostname to Caddy). Do not attach it to
+  the tunnel.
+- **Cognee backend and UI are on the server; MCP is local.** There is no
+  `cognee-mcp` container, extra hostname, or published Cognee host port.
+  The UI is built from the official 1.6.19 frontend with `basePath=/cognee/ui`
+  and no DB/env secrets; it calls the backend same-origin at
+  `http://<host>/cognee`. Caddy rewrites the `/api/` `Location` headers and the
+  `auth_token_refresh` cookie path under `/cognee`. MCP is a local `uvx` stdio
+  process; never give it the database credentials.
 - **The NGC key is a credential.** Keep `NGC_API_KEY` in `.env.ngc` (mode
   `600`, ignored by git), never in `.env`, documentation, or a shell command.
   GoModel receives every `.env` variable through `env_file` and must not
@@ -1423,8 +1677,11 @@ Security notes:
 
 On a cold boot, start Basalt first and wait for health before starting the
 rest. Basalt sizes its expert cache and unified-memory plan from `MemAvailable`;
-letting it make that plan before `qwen-embed` (~8 GiB) and `nemotron-nim`
-(~9 GiB) take their memory avoids a reduced initial plan.
+letting it make that plan before `qwen-embed` (~8 GiB), `nemotron-nim`
+(~9 GiB), PostgreSQL (1 GiB cap), and Cognee (4 GiB cap) take their memory
+avoids a reduced initial plan. Create `.env.postgres` and `.env.cognee` from
+their templates before the first start (mode 600); Compose will not load
+without them.
 
 ```bash
 docker compose up -d basalt
@@ -1437,11 +1694,14 @@ docker compose ps
 ```
 
 Expected: `basalt`, `qwen-embed`, `nim-cache-init` (Exited 0),
-`nemotron-nim`, `asr-bridge`, `tts-bridge`, `gomodel`, `docling-serve`, `caddy`,
-and `cloudflared` are `Up` (`nim-cache-init` completed). `cloudflared` needs a
-valid `TUNNEL_TOKEN` in `.env.cloudflare`; `nemotron-nim` needs `NGC_API_KEY`
-in `.env.ngc` and downloads its model profile into `nim_cache` on first boot,
-so initial startup can take several minutes.
+`nemotron-nim`, `asr-bridge`, `tts-bridge`, `gomodel`, `docling-serve`,
+`postgres`, `cognee-db-init` (Exited 0), `cognee`, `caddy`, and `cloudflared`
+are `Up` (the one-shot services completed). `postgres` starts with no
+application schema; `cognee-db-init` provisions `cognee_db`/`cognee_user`/
+`cognee` before `cognee` starts. `cloudflared` needs a valid `TUNNEL_TOKEN` in
+`.env.cloudflare`; `nemotron-nim` needs `NGC_API_KEY` in `.env.ngc` and
+downloads its model profile into `nim_cache` on first boot, so initial startup
+can take several minutes.
 
 ### Logs
 
@@ -1451,9 +1711,15 @@ docker compose logs -f qwen-embed
 docker compose logs -f nemotron-nim asr-bridge
 docker compose logs -f tts-bridge
 docker compose logs -f gomodel caddy
+docker compose logs -f postgres cognee
 docker compose logs -f docling-serve
 docker compose logs -f cloudflared
 ```
+
+The local MCP logs are not Compose logs; run them on the dev machine.
+Cognee startup logs can include a tokenizer lookup warning for the local
+embedding alias (`llama-cpp/qwen3-embedding-4b` is not a Hugging Face repo); it
+falls back to approximate token counts and is benign.
 
 ### Restart and recreate
 
@@ -1463,15 +1729,16 @@ docker compose restart qwen-embed
 docker compose restart nemotron-nim asr-bridge
 docker compose restart tts-bridge
 docker compose restart gomodel caddy
+docker compose restart postgres cognee
 docker compose restart docling-serve
 docker compose restart cloudflared
 ```
 
 Restarting `basalt` or `qwen-embed` reloads the model, which takes minutes for
 Basalt and a few seconds for embeddings. `restart` does not reload `.env`,
-`.env.ngc`, or `.env.cloudflare`. After changing any of those files,
-`config/gomodel/config.yaml`, or `config/caddy/Caddyfile`, recreate the
-affected containers:
+`.env.postgres`, `.env.cognee`, `.env.ngc`, or `.env.cloudflare`. After changing
+any of those files, `config/gomodel/config.yaml`, or `config/caddy/Caddyfile`,
+recreate the affected containers:
 
 ```bash
 docker compose up -d --force-recreate basalt
@@ -1479,9 +1746,19 @@ docker compose up -d --force-recreate qwen-embed
 docker compose up -d --force-recreate nemotron-nim asr-bridge
 docker compose up -d --force-recreate tts-bridge
 docker compose up -d --force-recreate gomodel caddy
+docker compose up -d --force-recreate postgres
+docker compose up -d --force-recreate cognee
 docker compose up -d --force-recreate docling-serve
 docker compose up -d --force-recreate cloudflared
 ```
+
+Changing `.env.cognee` requires recreating `cognee`; after changing
+`DB_PASSWORD`, rerun `docker compose run --rm cognee-db-init` first so the role
+password matches. After changing `.env.postgres`, recreate `postgres`. Run
+`docker compose run --rm cognee-db-init` after changing the provisioner or its
+`APP_*` values. Rotating the GoModel managed key requires updating both
+`LLM_API_KEY` and `EMBEDDING_API_KEY` in `.env.cognee` and recreating
+`cognee`.
 
 Changing `BASALT_MAX_CONTEXT`, `BASALT_MAX_RUNNING`, `BASALT_KV`,
 `BASALT_MODEL_FILE`, or another `BASALT_*` value requires recreating Basalt.
@@ -1540,13 +1817,15 @@ docker run --rm -v localme_basalt_data:/data alpine chown -R 1000:1000 /data
    ```
 
    Expect `Registered tunnel connection` lines and a Healthy tunnel in
-   Cloudflare. Outbound TCP/UDP `7844` may be required if host egress is
-   filtered. No router port forwarding is needed.
+   Cloudflare. Allow outbound TCP **and** UDP `7844` in the host firewall: this
+   host currently reports degraded transport with TCP 7844 blocked and runs on
+   QUIC only. No router port forwarding is needed.
 5. Before relying on the public hostname, protect the full Caddy surface:
    use Cloudflare Access for `/gomodel/*`, `/basalt/*`, and `/docling/*`; set
    `DOCLING_API_KEY` in `.env` and recreate `docling-serve` if Docling is
-   reachable; block `/vllm/*` at Cloudflare or leave no server behind it.
-   `/v1/*` still requires GoModel keys.
+   reachable; block `/vllm/*` and `/cognee/*` at Cloudflare or leave no server
+   behind them. `/v1/*` still requires GoModel keys; `/cognee/*` is protected by
+   Cognee API keys/login but must not be public.
 
 To change the token later, update `.env.cloudflare` and recreate `cloudflared`.
 Removing a public or private-hostname route, or an Access policy, is done in
@@ -1566,18 +1845,22 @@ with `docker compose build basalt` after changing `BASALT_VERSION`,
 locally from pinned llama.cpp; rebuild it with `docker compose build qwen-embed`
 after changing `EMBED_BUILD_COMMIT` or `docker/embed/Dockerfile`. `asr-bridge`
 and `tts-bridge` are local Python images; rebuild them after changing their
-code, requirements, or pinned versions. Docling Serve
-follows `DOCLING_IMAGE`, which defaults to the floating
-`docling-serve-cu13:main` tag because upstream publishes no release tags for
-the CUDA builds; pin a digest to stop `docker compose pull` from moving it
-under you. Caddy is pinned (`caddy:2.11.9-alpine`); change the tag deliberately.
-`cloudflared` is pinned to `cloudflare/cloudflared:2026.12.0`; change the
-tag/digest deliberately. `--no-autoupdate` disables in-container self-updates,
-so image updates are manual.
+code, requirements, or pinned versions. GoModel, Docling Serve, Caddy,
+`cloudflared`, `postgres`, `cognee`, the NIM, and `nim-cache-init` all default
+to image digests in Compose (`GOMODEL_IMAGE` / `DOCLING_IMAGE` / `NIM_IMAGE`
+overrides available), so `docker compose pull` does not move them underneath
+you; move versions and digests deliberately, and run a Cognee schema and
+restore check before upgrading its image. The local dev MCP is pinned
+separately to `cognee-mcp==1.0.1`.
+`--no-autoupdate` disables in-container self-updates, so image updates are
+manual.
 
 `docker compose pull` pulls every service image, including the roughly 9 GB
 Docling CUDA image. To update one service only, name it:
 `docker compose pull docling-serve && docker compose up -d docling-serve`.
+A Cognee upgrade must preserve the provisioner's schema and ownership; run a
+backup first, update the pinned image, recreate `cognee`, watch migrations, and
+verify no tables appeared in `public`.
 
 ### Stop
 
@@ -1585,14 +1868,16 @@ Docling CUDA image. To update one service only, name it:
 docker compose down --remove-orphans
 ```
 
-This stops Basalt, `qwen-embed`, `cloudflared`, and the rest of the stack,
-disconnects the remote hostname, and frees the GPU. `--remove-orphans` also
-removes stale containers from the retired vLLM service if one still exists. It
-keeps the `gomodel_data`, `caddy_data`, `caddy_config`, and `basalt_data`
-volumes, including dashboard keys and usage. The `.env.cloudflare` token file
-remains on disk and is not deleted by Compose. The host model files and build
-caches remain on disk. The `.basalt` model pack and the embedding GGUF are
-read-only host bind mounts and are never deleted by Compose.
+This stops Basalt, `qwen-embed`, `cloudflared`, `postgres`, `cognee`, and the
+rest of the stack, disconnects the remote hostname, and frees the GPU.
+`--remove-orphans` also removes stale containers from the retired vLLM service
+if one still exists. It keeps the `gomodel_data`, `caddy_data`, `caddy_config`,
+`basalt_data`, `postgres_data`, `cognee_data`, and `cognee_system` volumes,
+including dashboard keys, usage, Cognee's database, and its stored source
+bytes. The `.env.cloudflare` token file and the other secret env files remain on
+disk and are not deleted by Compose. The host model files and build caches
+remain on disk. The `.basalt` model pack and the embedding GGUF are read-only
+host bind mounts and are never deleted by Compose.
 
 To delete the remaining data as well:
 
@@ -1635,9 +1920,36 @@ The `basalt_data` volume holds Basalt's engine log and runtime state under
 `HOME=/data`. It can be recreated; the `.basalt` model pack is a read-only host
 bind mount and is not part of the volume.
 
+### Cognee backup and restore
+
+Cognee's persistent state is **PostgreSQL `cognee_db` plus the `cognee_data`
+volume**. There is no Markdown archive; `cognee_data` stores the raw uploaded
+source bytes and derived text. `cognee_system` is runtime state and is not
+backed up. Both scripts use Docker and the live containers/volumes; run them
+from the repository root.
+
+```bash
+# Consistent logical dump + data-volume archive under backups/cognee-<UTC>/
+scripts/cognee/backup.sh
+
+# Destructive restore from a specific backup; stops cognee, drops/recreates
+# cognee_db, restores the dump, reprovisions grants/search_path/limits,
+# replaces cognee_data, and waits for backend health.
+scripts/cognee/restore.sh backups/cognee-YYYYmmddTHHMMSSZ --yes
+```
+
+The backup directory holds `cognee_db.dump` (`pg_dump -Fc`), `cognee_data.tgz`,
+and `SHA256SUMS`. `restore.sh` verifies the checksums, requires `--yes`, removes
+the provisioned empty schema before restoring, and re-runs `cognee-db-init`
+afterward to enforce role/database settings. Stop local MCP/helper writes before a
+restore. Do not restore by copying `/var/lib/postgresql/data`; logical dumps
+keep the shared server's other databases untouched. Test a restore drill before
+a Cognee image upgrade and after changing the provisioner.
+
 The embedding GGUF is a read-only host bind mount. The host build caches for
 `qwen-embed` can be regenerated. `docker compose down -v` does not delete host
-model files or build caches.
+model files or build caches, but it **does delete `postgres_data` and
+`cognee_data`**: keep a current backup before using `-v`.
 
 ## 12. Verification checklist
 
@@ -1807,6 +2119,67 @@ Expected: `/v1/audio/voices` lists 9 IDs (`aiden`, `dylan`, `eric`,
 24 kHz mono PCM WAV (or the requested `mp3`/`flac`/`pcm`/`aac`/`opus`) with
 reasonable volume and no clipping. `tts-bridge` uses ~2.7 GiB GPU in `nvidia-smi`.
 
+Cognee backend and PostgreSQL:
+
+```bash
+curl -fsS http://127.0.0.1/cognee/health
+# Unauthenticated API calls must be refused.
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/cognee/api/v1/datasets   # expect 401
+# Trailing-slash redirects must stay under /cognee (expect Location .../cognee/api/v1/datasets).
+TOKEN="$(cat ~/.config/opencode/secrets/cognee-memory-api-key)"
+curl -s -D - -o /dev/null http://127.0.0.1/cognee/api/v1/datasets/ -H "X-Api-Key: $TOKEN" | grep -i '^location:'
+curl -fsSL http://127.0.0.1/cognee/api/v1/datasets -H "X-Api-Key: $TOKEN" | jq -r '.[].name'
+
+# Same-origin UI login, refresh, and protected API calls (no "Session expired").
+curl -s -o /dev/null -w 'ui=%{http_code}\n' http://127.0.0.1/cognee/ui
+curl -fsS http://127.0.0.1/cognee/ui/api/runtime-config   # {"backendUrl":"http://barsana/cognee"}
+set -a; . ./.env.cognee; set +a
+jar=/tmp/opencode/cognee-ui-cookies.txt; rm -f "$jar"
+curl -s -c "$jar" -o /dev/null -w 'login=%{http_code}\n' -X POST http://127.0.0.1/cognee/api/v1/auth/login \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  --data-urlencode "username=$DEFAULT_USER_EMAIL" --data-urlencode "password=$DEFAULT_USER_PASSWORD"
+# Refresh cookie must be scoped to /cognee/api/v1/auth.
+grep auth_token_refresh "$jar"
+for p in /api/v1/users/me /api/v1/activity/agents /api/v1/datasets; do
+  curl -s -b "$jar" -o /dev/null -w "$p=%{http_code}\n" "http://127.0.0.1/cognee$p"
+done
+curl -s -b "$jar" -o /dev/null -w 'refresh=%{http_code}\n' -X POST http://127.0.0.1/cognee/api/v1/auth/refresh
+
+docker compose ps postgres cognee cognee-ui
+docker compose exec -T postgres psql -X -U postgres -d cognee_db -At -c \
+  "SELECT schemaname, count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') GROUP BY 1 ORDER BY 1; \
+   SELECT count(*) FROM pg_tables WHERE schemaname='public'; \
+   SELECT e.extname, n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='vector';"
+# Expect only cognee tables plus one ds_<dataset_id> schema per dataset,
+# 0 public tables, and vector in public (Cognee's shared dataset handlers).
+# For Cognee, has_database_privilege('cognee_user','cognee_db','CREATE') = t
+# is required for schema creation only; rolcreatedb remains false and
+# has_schema_privilege('cognee_user','public','CREATE') must be f (USAGE=t).
+
+docker compose exec -T postgres psql -X -U postgres -d postgres -At -c \
+  "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolconnlimit FROM pg_roles WHERE rolname='cognee_user'; \
+   SELECT has_schema_privilege('cognee_user','public','CREATE'), has_database_privilege('cognee_user','cognee_db','CREATE');"
+# Expect f f f 24 and t|f (CREATE on cognee_db for ds_* schemas only;
+# no CREATE on public, USAGE on public for the vector type). A CREATE TABLE
+# public.x as cognee_user must still fail.
+
+opencode mcp list   # expect cognee-memory connected (local uvx stdio)
+```
+
+Local ingestion smoke test (no workspace file is written):
+
+```bash
+scripts/cognee/ingest.py ./sample.pdf --project my-project --agent opencode/research
+# Then confirm the Agent/Source/Source-SHA256 prefix appears in Cognee chunks and
+# recall works across datasets through the local cognee-memory MCP tools.
+```
+
+Failover note: Cognee uses `local-llm`, which tries Basalt first and can fail
+over to `opencode-go/hy4-flash` after 300 seconds or on a retryable local
+failure. Verify with `docker compose stop basalt`, a `local-llm` request
+(expect `"provider":"opencode-go"`), then `docker compose start basalt` and
+confirm it returns to `"provider":"basalt"`. Embeddings have no failover.
+
 Exposure checks:
 
 ```bash
@@ -1817,11 +2190,16 @@ docker port localme-asr-bridge               # no output
 docker port localme-tts-bridge               # no output
 docker port localme-cloudflared              # no output
 docker port localme-caddy                    # 80/tcp only
+docker port localme-postgres                 # 127.0.0.1:5432 only
+docker port localme-cognee                   # no output
+docker port localme-cognee-ui                # no output
 ss -ltn | grep -E ':443\b' || echo 443_closed   # no listener
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/qwen-embed   # 404
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/asr-bridge   # 404
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/tts-bridge   # 404
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/nemotron-nim # 404
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/cognee/docs  # 404 (not proxied)
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/cognee       # 404 (base has no UI)
 ```
 
 Cloudflare Tunnel checks (replace `<tunnel-host>` with the public hostname):
@@ -1868,10 +2246,10 @@ under load. If experts spill or memory is below the floor, see
 |---|---|---|
 | `401 Unauthorized` | Missing or wrong key, or wrong header | Use `Authorization: Bearer <key>` or `x-api-key: <key>`. Confirm the key in `.env` or the dashboard. |
 | `503 model registry not ready: no models have been loaded yet` | GoModel is still starting, or no provider is reachable | Wait a few seconds and retry. Check `docker compose logs gomodel` for provider errors. |
-| `/gomodel/v1/models` has no `opencode-go/...` entries | `OPENCODE_API_KEY` is blank or invalid | Set a valid key in `.env`, then `docker compose up -d --force-recreate gomodel`. |
+| `/gomodel/v1/models` has no `opencode-go/...` entries, or `local-llm` fails over with `403 Workspace access denied` | `OC_API_KEY` was not exported in the shell when `gomodel` was recreated, or the key lacks Go workspace access | Run `source ~/.bashrc`, verify `OC_API_KEY` is set, then `docker compose up -d --force-recreate gomodel`. Keep the key out of `.env`. |
 | Upstream returns `403 Workspace access denied` | The key's workspace has no Go access, or the model is not enabled for it | Verify the Go subscription and enabled models in the OpenCode Console, and use a key from that workspace. |
 | `vllm/...` no longer appears in `/v1/models` | Expected: the vLLM provider and bundled service were retired | Use `local-llm` through GoModel. `/vllm/*` is only an ops escape hatch for an external server. |
-| Local chat fails but `local-llm` is listed | Basalt is stopped, still loading, or unreachable; no failover exists | Wait for `localme-basalt` health or inspect `docker compose logs basalt`; retry. |
+| `local-llm` unexpectedly answers from `opencode-go` | Basalt is stopped/loading, a local attempt exceeded 300s (including long streamed agent/tool calls), or GoModel's provider health marked Basalt unavailable | Check `localme-basalt` health and `docker compose logs gomodel`; once Basalt is healthy, `session_affinity: false` returns requests to `"provider":"basalt"` automatically. If legitimate long local generations cut over, tune `timeout` vs `response_header_timeout` on the `local-llm` virtual model in `config/gomodel/config.yaml` (each applies per attempt; a larger `timeout` delays failover on a hung local engine). |
 | `/basalt/health` returns `503` | The model is loading (`--health-loading 503`) | Wait; check progress in the JSON or Basalt logs. A cold load can take minutes. |
 | `/basalt/health` returns `200` but `loaded` is false or Compose stays unhealthy | Model still loading or engine restarting | Follow `docker compose logs -f basalt`; verify the model file and memory floor. |
 | `basalt` container is restarting | Model missing/unreadable, legacy env var rejection, port conflict, CUDA/cuBLAS mismatch, or OOM | Check `docker compose logs --tail=200 basalt`. Run `basalt doctor`; remove legacy `BASALT_*`; confirm `nvidia-smi` and model path. |
@@ -1932,6 +2310,26 @@ under load. If experts spill or memory is below the floor, see
 | `cloudflared` cannot resolve or reach `gomodel`, `basalt`, `qwen-embed`, or `docling-serve` | Expected: the connector joins only the `tunnel` network shared with Caddy | Do not attach it to the default network. Route only to `http://caddy:80`. |
 | `TUNNEL_TOKEN` ended up in `.env` | Main `.env` is loaded into GoModel and other containers through `env_file` | Move the token to `.env.cloudflare`, remove it from `.env`, rotate the token in Cloudflare if exposed, then recreate `gomodel` and `cloudflared`. |
 | Old `localme-basalt` image/container or Qwen pack is still present | Post-migration cleanup not completed | After validating the new stack, remove stale containers/images and `Qwen3.8-FN-NVFP4-DQ6_K.basalt` to recover disk. Do not remove the Mistral pack. |
+| Compose fails with missing `.env.postgres` or `.env.cognee` | New secret files not created | Copy `.env.postgres.example` and `.env.cognee.example`, fill secrets, `chmod 600`. Never put them in `.env`; GoModel would receive them. |
+| `cognee` restarts with `DEFAULT_USER_EMAIL` validation error | `.local`/reserved domain rejected by email validation | Use `cognee@localme.example.com` (default) or another valid address; recreate `cognee`. |
+| `cognee-db-init` fails at `ALTER DATABASE` syntax or role/db exists | Old provisioner bug or partially applied run | Update to the current script; it is idempotent and can be rerun with `docker compose run --rm cognee-db-init`. |
+| `cognee` healthy but API says `401 Authentication required` | Missing/wrong `X-Api-Key` or no login cookie | Use `X-Api-Key: <Cognee API key>` for scripts/MCP; sign in with `DEFAULT_USER_EMAIL`/`DEFAULT_USER_PASSWORD` for UI. `REQUIRE_AUTHENTICATION=true` always requires a credential. |
+| API calls through Caddy redirect to `/api/v1/...` and lose `/cognee` | Trailing-slash 307 from FastAPI | Caddy must keep `header_down Location /api/ /cognee/api/` in the `/cognee` handler. Verify with `curl -D - /cognee/api/v1/datasets/ -H "X-Api-Key: $TOKEN"`; `Location` must start `/cognee/api/`. |
+| `/cognee/*` reachable from the public tunnel hostname | Catch-all Caddy site also serves the LAN path | Add a Cloudflare edge rule blocking `/cognee/*` (and ideally `/v1` Access policy as needed). Caddy's `remote_ip` guard cannot tell `cloudflared` from LAN. |
+| Tables appeared in schema `public` or `cognee_user` can create objects there | Provisioner not run, wrong role, or manual SQL | Run `docker compose run --rm cognee-db-init`; verify role attributes/privileges (`rolsuper/createdb/createrole = f`, `rolconnlimit=24`) and `has_schema_privilege(...,'public','CREATE') = f`. Never grant `CREATE` on `public` or run Cognee as `postgres`. |
+| `vector` extension in `cognee` or missing, or `type "halfvec" does not exist` during cognify | Database initialized with old settings, or `cognee_user` lacks `USAGE` on `public` | Cognee's `pgvector_shared` handlers pin `search_path = ds_<id>, public`, so `vector`/`halfvec` must be in `public` and `cognee_user` needs `USAGE` (not `CREATE`) on `public`. Re-run `docker compose run --rm cognee-db-init` with the current provisioner; verify `pg_extension.extnamespace` and `has_schema_privilege('cognee_user','public','USAGE') = t`. |
+| Dataset-scoped `recall` returns chunks from other datasets | `ENABLE_BACKEND_ACCESS_CONTROL=false` (Cognee 1.6.19 skips dataset context) | Keep `ENABLE_BACKEND_ACCESS_CONTROL=true`, `VECTOR_DATASET_DATABASE_HANDLER=pgvector_shared`, and `GRAPH_DATASET_DATABASE_HANDLER=postgres_graph_shared`; recreate `cognee`. Never disable access control to reduce token overhead on this stack. |
+| `cognify` fails with `UndefinedObjectError: type "halfvec" does not exist` | `cognee_user` lacks USAGE on `public` or vector not in `public` | Re-run provisioning; check `SET search_path = ds_<dataset>, public; SELECT 'halfvec'::regtype` as `cognee_user`. |
+| Cognee image starts then exits; logs mention tokenizer `llama-cpp/qwen3-embedding-4b is not a local folder` | Benign local embedding alias tokenizer fallback to TikToken | Ignore the warning; embeddings still resolve through GoModel with 2560 dimensions. It is not a database or model connection failure. |
+| Cognee extraction is slow or switches to `opencode-go` | Basalt's two slots are busy with agent chat or a local attempt exceeded 300s; `local-llm` fails over to `opencode-go/hy4-flash` | Expected local-first tradeoff. Reduce concurrent load or wait for Basalt; `session_affinity: false` returns requests to Basalt once healthy. Watch cloud usage/cost, since Cognee content may leave the machine on failover. |
+| MCP starts but connects to the wrong DB/auth or reads project `.env` | `cognee-mcp` launched without fixed `cwd`; Cognee library loads `.env` found upward and overrides env | Keep `cwd` set to `/home/nilayparikh/.config/opencode` in the OpenCode MCP config (or an equally clean directory with no `.env`), and pass `COGNEE_BASE_URL`, `COGNEE_API_KEY`, `COGNEE_API_AUTH_SCHEME=x-api-key` in `environment`. |
+| MCP tools missing after changing OpenCode config | `uvx` first-run dependency install is still running or the `COGNEE_API_KEY` file substitution is empty | Pre-warm with `uvx --from cognee-mcp==1.0.1 cognee-mcp --help`; verify `opencode mcp list` shows connected and the key file is non-empty mode 600. Code Mode exposes server tools under `cognee-memory`. |
+| Cognee UI shows `Session expired` on `/api/v1/...` | Refresh cookie path `/api/v1/auth` or hardcoded `/local-login` redirects lost under the `/cognee` prefix | Keep Caddy's `header_down Set-Cookie Path=/api/v1/auth Path=/cognee/api/v1/auth`, `AUTH_TOKEN_COOKIE_SECURE=false` in `.env.cognee`, and the `basePath` + local-login patches in `docker/cognee-ui/Dockerfile` / `patch-base-path.js`; rebuild `cognee-ui` and recreate `cognee` + `caddy`. Do not run an unpatched local `uvx` UI against `/cognee` from a different origin. |
+| `/cognee/ui` assets or routes return `404` | Caddy stripped `/cognee/ui` before proxying, so Next.js `basePath=/cognee/ui` did not match | Pass `/cognee/ui/*` to `cognee-ui:3000` untouched (no `uri strip_prefix`); recreate `caddy`. |
+| Cognee UI cannot reach the backend or CORS errors | `COGNEE_BACKEND_URL` set to the internal service name or a different origin without CORS | Set `COGNEE_BACKEND_URL=http://<host>/cognee` (browser-reachable canonical path, same origin as the UI) and recreate `cognee-ui`. |
+| `scripts/cognee/backup.sh` says `pg_dump: command not found` / service error | `docker compose exec` was used instead of `docker exec` (fixed in repo) or wrong container name | Use the current script; it runs `docker exec localme-postgres pg_dump ...`. Override `POSTGRES_CONTAINER`/`COGNEE_VOLUME` only if names differ. |
+| `restore.sh` fails with `schema "cognee" already exists` or constraint drop errors | Provisioned schema not cleared, or old `--clean` restore | Current script drops `vector`/schema after pre-provisioning, restores without `--clean`, then reprovisions. Always pass `--yes`; use a backup whose checksums verify. |
+| Need to add another app to the shared Postgres | No per-app objects should share `cognee` | Reuse `scripts/postgres/provision-app.sh` with new `APP_NAME`, `APP_DB`, `APP_ROLE`, `APP_SCHEMA`, `APP_PASSWORD`; optionally `APP_VECTOR=1`. Do not reuse `cognee_user` or create tables in `public`. |
 
 ## 14. Change impact matrix
 
@@ -1972,8 +2370,21 @@ under load. If experts spill or memory is below the floor, see
 | `TUNNEL_TOKEN` / `.env.cloudflare` | Never add it to `.env`. Rotate in Cloudflare if exposed, keep the file mode `600`, and recreate `cloudflared`. Recreate `gomodel` too if the token ever sat in `.env`. |
 | `cloudflared` image, command, or network | Keep it outbound-only, no host ports, `--no-autoupdate`, and only on `tunnel` with Caddy. Current image pin: `cloudflare/cloudflared:2026.12.0`. Recreate `cloudflared`. |
 | Caddy networks or `tunnel` network | Only Caddy and cloudflared may share `tunnel`; recreate Caddy and cloudflared. Keep Caddy's Docker subnet inside `CADDY_ALLOWED_NETWORKS`. If the `openai.barsana.internal` alias changes, update the Cloudflare route origin and recreate Caddy. |
-| Cloudflare public or private-hostname route | Service URL must be `http://caddy:80` (or `http://openai.barsana.internal:80`); configure Access for admin/Docling paths and block `/vllm/*`; update README/AGENTS verification hostname examples. No container recreate needed for dashboard route changes. |
+| Cloudflare public or private-hostname route | Service URL must be `http://caddy:80` (or `http://openai.barsana.internal:80`); configure Access for admin/Docling paths and block `/vllm/*` and `/cognee/*`; update README/AGENTS verification hostname examples. No container recreate needed for dashboard route changes. |
 | `.env.example` defaults | Keep aligned with Compose defaults and README/AGENTS counts. |
+| `.env.postgres` / `postgres` image or admin password | Recreate `postgres` only for deliberate rotation; existing `postgres_data` is preserved. Never move these secrets into `.env`. |
+| `scripts/postgres/provision-app.sh`, `APP_*`, or `.env.cognee` `DB_PASSWORD` | Rerun `docker compose run --rm cognee-db-init` first (resets role password/grants/limits), then recreate affected app container. Keep `VECTOR_DB_PASSWORD` and `GRAPH_DATABASE_PASSWORD` in sync. |
+| Adding another PostgreSQL application | Reuse the provisioner with its own `APP_NAME`, `APP_DB`, `APP_ROLE`, `APP_SCHEMA`, `APP_PASSWORD`; never reuse `cognee_user` or write to `public`. Back up each app database separately. |
+| Cognee backend `.env.cognee` or `COGNEE_IMAGE` | Recreate `cognee`; run migrations; verify no tables in `public` and `vector` in `public` with USAGE. Managed-key rotation updates both `LLM_API_KEY` and `EMBEDDING_API_KEY`. If `AUTH_TOKEN_COOKIE_SECURE` changes, verify UI login/refresh over HTTP. |
+| `COGNEE_UI_IMAGE`, `docker/cognee-ui/Dockerfile`, or `patch-base-path.js` | Rebuild `cognee-ui`; verify `/cognee/ui`, `/cognee/ui/api/runtime-config`, asset loads, login, refresh, and `/api/v1/activity/agents` + `/api/v1/datasets` with the browser cookie jar. |
+| Caddy `/cognee` or `/cognee/ui` route | Recreate `caddy`; verify `/api/` `Location` and `auth_token_refresh` `Set-Cookie` stay under `/cognee`, and that `/cognee/ui/*` is passed to `cognee-ui:3000` without stripping its prefix. Block `/cognee/*` at Cloudflare edge. |
+| `ENABLE_BACKEND_ACCESS_CONTROL`, `VECTOR_DATASET_DATABASE_HANDLER`, `GRAPH_DATASET_DATABASE_HANDLER`, `APP_VECTOR_SCHEMA`, `APP_SEARCH_PATH`, or `APP_ALLOW_CREATE_SCHEMA` | Keep access control `true` and shared handlers; disabling it leaks dataset-scoped vector search. Changing schema/vector layout requires reprovisioning and a restore/drill; verify `halfvec` under `ds_<id>, public`. |
+| `.env.cognee` `LLM_MODEL`, the `cognee-backend` allowlist, or `local-llm` failover targets | Keep `LLM_MODEL=openai/local-llm` and the key allowlist `["local-llm", "llama-cpp/qwen3-embedding-4b"]`; recreate `gomodel` with `OC_API_KEY` exported and `cognee`, then test a completion plus an embedding with Basalt up and stopped. |
+| `OC_API_KEY` in `~/.bashrc` | Recreate `gomodel` from an interactive shell (`source ~/.bashrc`) so Compose passes it as `OPENCODE_GO_API_KEY`; never move it into `.env`. |
+| `config/caddy/Caddyfile` Cognee route or redirect rewrite | Recreate `caddy`; verify `/cognee/health`, 401 without key, and a trailing-slash dataset call keeps `Location` under `/cognee`. Block `/cognee/*` at Cloudflare for LAN-only memory. |
+| `config/opencode/AGENTS.md`, `opencode.jsonc.example`, MCP version, or API key | Sync the global symlink/config, keep `cwd` clean of project `.env`, re-check `opencode mcp list` and `cognee-memory` tools, and rotate/revoke the Cognee key on exposure. |
+| `scripts/cognee/ingest.py` or dataset naming/attribution rules | Update global instructions, README, and this matrix; test Docling conversion and inspect stored chunks for `Agent:`/`Source:`/`Source-SHA256:`. |
+| Cognee backup/restore/provisioner or volume names | Run a fresh backup and destructive restore drill; verify `pg_dump` + `cognee_data.tgz` checksums, datasets/search, and zero `public` tables after restore. |
 
 ## 15. Decision log
 
@@ -2000,6 +2411,15 @@ under load. If experts spill or memory is below the floor, see
 | 2026-12-27 | Add permanent local ASR: NVIDIA Speech NIM `nemotron-asr-streaming:1.5` (`type=multi,batch_size=32`, INT8 TensorRT on GB10) serving `nvidia/nemotron-3.5-asr-streaming-0.6b`, plus an internal OpenAI-compatible `asr-bridge` translating `/v1/audio/transcriptions` and `/v1/realtime?intent=transcription` to NIM's Riva gRPC `StreamingRecognize`. Expose as `local-asr` → `nemotron-nim/nemotron-3.5-asr-streaming-0.6b` through GoModel with auto language detection, `ASR_BRIDGE_API_KEY` internal auth, and `NGC_API_KEY` isolated in `.env.ngc`. | User chose NVIDIA NIM over audio.cpp/NeMo while requiring both batch and live streaming through GoModel; the bridge gives both modes GoModel keys, allowlists, usage tracking, and `log_audio_bodies: false` without enabling any passthrough/bypass route. Measured ~9 GiB total for the ASR profile fits the planned 8-12 GiB budget, leaving ~41 GiB `MemAvailable` beside 384K Basalt. |
 | 2026-12-27 | Remove all hinglish-dub / VaniDub Studio additions: Caddy `/dub` route and tunnel-subnet abort, the `../pyvideotrans/run` bind mount, all README/AGENTS docs, the sibling `~/.sources/hinglish-dub` repo, and the dub commits/artifacts in `~/.sources/pyvideotrans` (reset to upstream `89f5ba6`) | User asked to remove all dub work and keep the rest of the stack unchanged; no host dub process was running and ~26 GiB of disk was freed. |
 | 2026-12-27 | Add local TTS: Qwen3-TTS 12Hz 0.6B CustomVoice via an internal OpenAI-compatible `tts-bridge` (official `qwen-tts==0.1.1`, `torch==2.9.1+cu130`, bfloat16 SDPA), exposed as `local-tts` → `qwen3-tts/qwen3-tts-0.6b-customvoice` through GoModel `/v1/audio/speech` and `/v1/audio/voices` | User chose CustomVoice over Base cloning and vLLM-Omni for a predictable ~2.7 GiB GPU footprint beside 384K Basalt, qwen-embed, and the ASR NIM; the bridge reuses the internal-credential + GoModel-only pattern so keys, allowlists, usage, and `log_audio_bodies: false` apply without a bypass route. |
+| 2026-12-27 | Restrict the `opencode-go` cloud allowlist to `deepseek-v4.1-flash` (DeepSeek V4.1 Flash 1214) and `hy4-flash` (displayed as Hy4.1 flash, `opencode-go/hy4-flash`) | User asked for an explicit narrow allowlist; GoModel allowlist mode can still enrich metadata and capabilities without adding upstream models. |
+| 2026-12-28 | Add a shared, application-agnostic PostgreSQL 17 + pgvector server (`pgvector/pgvector:1.0.0-pg17`, loopback only) with an idempotent per-application provisioner; provision Cognee as `cognee_db` / `cognee_user` / relational schema `cognee`, pinned `search_path`, no `public` tables, bounded pools/limits (final Cognee extension/schema placement refined below) | User wanted one Postgres server reusable by other capabilities without a default application schema or schema collisions; one database/role/schema per app gives stronger isolation than sharing a database and lets each app upgrade independently. |
+| 2026-12-28 | Run only the Cognee backend (`cognee/cognee:1.6.19`) on the server with no published host port; expose only `/cognee/api/v1/*` and `/cognee/health` through the existing catch-all Caddy site with a `/api/` Location rewrite; run MCP locally via `uvx --from cognee-mcp==1.0.1 cognee-mcp` stdio; drop the optional UI/tunnel | User disallowed new hostnames/DNS and SSH tunneling, and does not want a server UI. Official UI cookie auth cannot work reliably from a separate local origin through a stripped Caddy prefix. Canonical Caddy path is the sole client entry; Caddy's catch-all means `/cognee/*` must be blocked at Cloudflare edge. |
+| 2026-12-28 | Use PostgreSQL for Cognee relational (`cognee` schema), pgvector + `postgres_demo` graph with `pgvector_shared`/`postgres_graph_shared` per-dataset `ds_*` schemas, and Postgres session cache; `ENABLE_BACKEND_ACCESS_CONTROL=true` with `REQUIRE_AUTHENTICATION=true` (one default user owns all datasets) | Validation showed Cognee 1.6.19 skips dataset context and leaks cross-dataset chunks in vector search when access control is off. Enabling it with shared handlers restores real project isolation without leaving `cognee_db`, adding Neo4j, or creating multiple users; `vector` in `public` (USAGE only) is required by the shared handlers. Postgres graph demo limitations (serialized writes, no Cypher/NL search) accepted. |
+| 2026-12-28 | Add GoModel `cognee-llm` failover virtual model: `basalt/local-llm` first, `opencode-go/deepseek-v4.1-flash` second (300s per attempt); Cognee uses a `cognee-backend` managed key allowlisted to `cognee-llm` and `llama-cpp/qwen3-embedding-4b`, with local `openai_compatible` embeddings at 2560 dimensions | User initially chose local LLM first with DeepSeek fallback. Superseded same day below. |
+| 2026-12-28 | Remove `cognee-llm`; point Cognee directly at `openai/local-llm` and allowlist `cognee-backend` only for `local-llm` and `llama-cpp/qwen3-embedding-4b` | User questioned maintaining an extra alias that was just a wrapper around `local-llm`. DeepSeek fallback returned `403 Workspace access denied` and risked sending memory content to a cloud provider, so the extra virtual model added complexity without working failover. This keeps one client-facing local chat alias. |
+| 2026-12-28 | Convert the single `local-llm` virtual model itself to `strategy: failover` (`basalt/local-llm` → `opencode-go/hy4-flash`, 300s per attempt, `session_affinity: false`); manage `OC_API_KEY` in `~/.bashrc`, mapped by Compose to `OPENCODE_GO_API_KEY`, and remove the cloud key from `.env` | User provided a working OpenCode Go key in `~/.bashrc` (verified 200 on `hy4-flash`) and asked for failover on the one shared alias rather than adding another virtual model. All `local-llm` clients including Cognee can now fail over to Hy4.1 flash on local outage/timeout, so prompts and memory content may reach OpenCode Go and incur usage cost; `session_affinity: false` ensures traffic returns to Basalt as soon as it recovers. |
+| 2026-12-28 | Replace the Markdown archive design with direct Cognee storage: no workspace `.md`, datasets `project-<slug>`/`general`, attribution prefix `Agent:`/`Source:`/`Source-SHA256:`, cross-dataset recall, NodeSets as tags, local `ingest.py` helper; backups are `pg_dump` + `cognee_data` | User changed the requirement to keep no intermediate files and store parsed documents directly; cross-agent recall now happens across all datasets before work. Dataset scoping replaces NodeSet filtering unavailable in current MCP `recall`. |
+| 2026-12-28 | Add `cognee-ui` as an internal Docker service mapped to `http://<host>/cognee/ui`, rebuilding the pinned official 1.6.19 frontend with `basePath=/cognee/ui` and patched local-login redirects; rewrite Caddy `/api/` `Location` and `auth_token_refresh` `Set-Cookie` path under `/cognee`; restore `AUTH_TOKEN_COOKIE_SECURE=false` | User asked for a server-hosted UI on the canonical path with no published host port or extra hostname. An unpatched local `uvx` UI had `Session expired` because the refresh cookie `Path=/api/v1/auth` and hardcoded `/local-login` redirects were lost under the stripped Caddy prefix. Same-origin basePath + cookie rewrite keeps the UI, API, and MCP on one canonical `/cognee` path with no SSH tunnel. |
 Keep this table updated when a behavior or boundary changes. Docs-only commits
 do not need an entry unless they change an operating decision.
 
@@ -2007,9 +2427,16 @@ do not need an entry unless they change an operating decision.
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` | Basalt v0.10.0 (default, Mistral 5 Nano), `qwen-embed`, `nim-cache-init`, `nemotron-nim`, `asr-bridge`, `tts-bridge`, GoModel, Docling Serve, Caddy, and `cloudflared`; named volumes, and private `tunnel` network |
-| `config/caddy/Caddyfile` | Unified port-80 edge, LAN allowlist, path routing, and the standard `/v1/*` rewrite into GoModel |
+| `docker-compose.yml` | Basalt v0.10.0 (default, Mistral 5 Nano), `qwen-embed`, `nim-cache-init`, `nemotron-nim`, `asr-bridge`, `tts-bridge`, GoModel, `postgres`, `cognee-db-init`, `cognee` backend, `cognee-ui`, Docling Serve, Caddy, and `cloudflared`; named volumes, and private `tunnel` network |
+| `config/caddy/Caddyfile` | Unified port-80 edge, LAN allowlist, path routing, `/v1/*` rewrite into GoModel, `/cognee/api/v1/*` + `/cognee/health` with Location and auth-cookie path rewrites, and `/cognee/ui` passthrough |
 | `config/gomodel/config.yaml` | GoModel's Basalt, local-embedding, `nemotron-nim`, and `qwen3-tts` model lists, cloud allowlist/pricing, `local-llm`/`local-embeddings`/`local-asr`/`local-tts` redirects, and audio/embedding request-logging policies |
+| `scripts/postgres/provision-app.sh` | Generic idempotent per-application PostgreSQL/role/schema/extension provisioner |
+| `scripts/cognee/ingest.py` | Local Docling → attributed Markdown → Cognee `add` + `cognify` helper; keeps no workspace Markdown files |
+| `scripts/cognee/backup.sh`, `scripts/cognee/restore.sh` | Cognee logical DB dump + `cognee_data` volume backup and destructive restore |
+| `config/opencode/AGENTS.md`, `config/opencode/opencode.jsonc.example` | Global memory instructions (symlinked to `~/.config/opencode/AGENTS.md`) and local MCP client config template |
+| `.env.postgres.example` | Template for the PostgreSQL cluster admin password (`.env.postgres`, mode 600) |
+| `.env.cognee.example` | Template for Cognee's backend config and DB/login/JWT/GoModel-key secrets (`.env.cognee`, mode 600) |
+| `docker/cognee-ui/Dockerfile`, `docker/cognee-ui/patch-base-path.js` | Pinned official Cognee UI 1.6.19 rebuild with `basePath=/cognee/ui` and patched local-login redirects; no DB secrets |
 | `docker/basalt/Dockerfile` | Basalt v0.10.0 official release-archive wrapper on CUDA 13.0.2 runtime, pinned archive + uv, system-Python venv |
 | `docker/basalt/entrypoint.sh` | Validates Mistral 5/v0.10.0 settings, rejects legacy fork vars, and builds the `basalt serve` command line |
 | `docker/embed/Dockerfile` | Pinned Arm64/sm_121 llama.cpp build on CUDA 13.0.3, static llama/ggml libraries |
@@ -2023,10 +2450,223 @@ do not need an entry unless they change an operating decision.
 | `.env.example` | Configuration template for GoModel, the providers, Basalt v0.10.0/Mistral 5, local embeddings, local ASR NIM, local TTS, Docling Serve, and Cloudflare Tunnel notes |
 | `.env.cloudflare.example` | Template for `.env.cloudflare` (tunnel token only; never commit the real file) |
 | `.dockerignore` | Keeps `.env`, `.env.*`, `.git`, models, and local artifacts out of the build context |
-| `.gitignore` | Ignores `.env`, `.env.*` (except `.env.example` and `.env.cloudflare.example`), Python bytecode, and local artifacts |
+| `.gitignore` | Ignores `.env`, `.env.*` (except `.env.example`, `.env.cloudflare.example`, `.env.postgres.example`, and `.env.cognee.example`), Python bytecode, and local artifacts |
 | `README.md` | User-facing setup and usage guide |
 | `AGENTS.md` | This maintainer and agent reference |
 | `MEMORY_MANAGEMENT.md` | Workload-group memory model, measured baseline, and the decision to keep all engines hot with current cache/reserve settings |
+
+## 17. Cognee shared research memory
+
+Cognee is the shared research and agent-memory store. The server runs the
+Cognee backend, its same-origin UI at `/cognee/ui`, and PostgreSQL; Cognee MCP
+runs on the developer machine. No SSH tunnel or extra host port is used. The
+design invariants are 23-27 above.
+
+### First-time setup
+
+1. Create the two secret files from their templates and fill them (mode `600`):
+
+   ```bash
+   cp -n .env.postgres.example .env.postgres
+   cp -n .env.cognee.example .env.cognee
+   chmod 600 .env.postgres .env.cognee
+   ```
+
+   - `.env.postgres`: `POSTGRES_PASSWORD` (generate with `openssl rand -hex 32`).
+   - `.env.cognee`: generate `DB_PASSWORD`, `DEFAULT_USER_PASSWORD`,
+     `FASTAPI_USERS_JWT_SECRET`, `FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET`,
+     and `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET`. Copy `DB_PASSWORD` into
+     `VECTOR_DB_PASSWORD` and `GRAPH_DATABASE_PASSWORD` as well. Leave
+     `LLM_API_KEY`/`EMBEDDING_API_KEY` for step 3. Do not put any of these in
+     `.env`.
+
+2. Recreate GoModel, then issue the dedicated managed key for `local-llm` plus
+   the local embedding target:
+
+   ```bash
+   docker compose up -d --force-recreate gomodel
+   curl -fsS http://127.0.0.1:8080/gomodel/v1/models \
+     -H "Authorization: Bearer $GOMODEL_MASTER_KEY" | jq -r '.data[].id' | grep -x local-llm
+
+   curl -fsS -X POST http://127.0.0.1:8080/gomodel/admin/auth-keys \
+     -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
+     -H 'Content-Type: application/json' \
+     -d '{"name":"cognee-backend","description":"Cognee backend","allowed_models":["local-llm","llama-cpp/qwen3-embedding-4b"]}'
+   ```
+
+   Put the returned `value` into **both** `LLM_API_KEY` and `EMBEDDING_API_KEY`
+   in `.env.cognee`. The key is a managed key, not the master key; it is denied
+   `opencode-go/*` and every other model directly.
+
+3. Start Postgres and run the idempotent provisioner before the backend:
+
+   ```bash
+   docker compose up -d postgres
+   docker compose run --rm cognee-db-init   # provisioning app='cognee' ... ready
+   docker compose up -d cognee
+   docker compose build cognee-ui
+   docker compose up -d cognee-ui
+   ```
+
+   `cognee-db-init` is one-shot and never mounted in
+   `docker-entrypoint-initdb.d`; running it again is safe and reapplies the
+   role password, connection limits, schema ownership, `search_path`, grants,
+   and extension check.
+
+4. Recreate Caddy for the new routes, then verify health/auth/redirect:
+
+   ```bash
+   docker compose up -d --force-recreate caddy
+   curl -fsS http://127.0.0.1/cognee/health
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/cognee/api/v1/datasets  # 401
+   ```
+
+   `barsana` is the LAN hostname for this Caddy; `http://barsana/cognee` is the
+   API base. The route is path-based only, so no DNS/hostname change is needed.
+   Add a Cloudflare edge rule blocking `/cognee/*` on any public hostname routed
+   to Caddy; do not rely on the API key as the only public protection.
+
+5. Create the local Cognee API key used by MCP/ingestion. Authenticate once
+   with `DEFAULT_USER_EMAIL` and `DEFAULT_USER_PASSWORD` via
+   `POST /api/v1/auth/login` and call `POST /api/v1/auth/api-keys`; save the
+   returned `key` to a mode `600` file outside the repo, e.g.
+   `~/.config/opencode/secrets/cognee-memory-api-key`. The key is a Cognee
+   credential, not the default password. MCP needs no database credentials.
+
+```bash
+TOKEN_URL="http://barsana/cognee/api/v1"
+EMAIL='cognee@localme.example.com'  # or DEFAULT_USER_EMAIL from .env.cognee
+# read DEFAULT_USER_PASSWORD from .env.cognee in your shell; do not commit it
+curl -fsS -c /tmp/cognee-cookies.txt -X POST "$TOKEN_URL/auth/login" \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  --data-urlencode "username=$EMAIL" --data-urlencode "password=$DEFAULT_USER_PASSWORD" >/dev/null
+curl -fsS -b /tmp/cognee-cookies.txt -X POST "$TOKEN_URL/auth/api-keys" \
+  -H 'Content-Type: application/json' -d '{"name":"dev-local-memory"}'
+# store the returned "key" in ~/.config/opencode/secrets/cognee-memory-api-key (mode 600)
+rm -f /tmp/cognee-cookies.txt
+```
+
+### Local MCP (developer machine)
+
+MCP is a local stdio process launched by OpenCode from
+`~/.config/opencode/opencode.jsonc` (template
+`config/opencode/opencode.jsonc.example`):
+
+```jsonc
+"cognee-memory": {
+  "type": "local",
+  "protocol": "2026-07-28",
+  "cwd": "/home/nilayparikh/.config/opencode",
+  "command": ["/home/nilayparikh/.local/bin/uvx", "--from", "cognee-mcp==1.0.1", "cognee-mcp"],
+  "environment": {
+    "COGNEE_BASE_URL": "http://barsana/cognee",
+    "COGNEE_API_KEY": "{file:~/.config/opencode/secrets/cognee-memory-api-key}",
+    "COGNEE_API_AUTH_SCHEME": "x-api-key",
+    "PYTHONUNBUFFERED": "1"
+  }
+}
+```
+
+- `protocol: "2026-07-28"` is required for OpenCode V2 to talk to FastMCP's
+  current stdio transport; with `auto` or `legacy` it can report that the
+  initialize handshake is not accepted and disconnect the MCP server.
+- `uvx` resolves `cognee-mcp==1.0.1` (PyPI), which depends on Cognee 1.6.17 but
+  talks to the 1.6.19 backend over REST in API mode. It supports `remember`,
+  `recall`, `list_datasets`, `create_dataset`, `forget`, sessions, and
+  `node_set`. Pre-warm with
+  `uvx --from cognee-mcp==1.0.1 cognee-mcp --help`; the first run downloads
+  the environment. Re-test when bumping either side.
+- Set `cwd` to a fixed directory with no `.env` in its parent chain. The
+  Cognee library loads the nearest `.env` it finds and lets those values
+  override the process environment; a project `.env` could otherwise inject
+  DB/provider settings or override the MCP API URL/key.
+- `COGNEE_API_KEY` holds a Cognee API key (scheme `x-api-key`); the server calls
+  `/api/v1/users/me` on every request. No `API_TOKEN` for HTTP is needed; this is
+  stdio, not an HTTP MCP server listening on the server.
+- The global instructions are `config/opencode/AGENTS.md`, symlinked to
+  `~/.config/opencode/AGENTS.md`; OpenCode loads them automatically in every
+  project. On this dev machine the config is already installed in
+  `~/.config/opencode/opencode.jsonc`.
+
+### Agent memory workflow
+
+- **Recall first, across datasets:** call `recall` without `dataset_ids` before
+  research/parsing. Then optionally look up `project-<repo-slug>` with
+  `list_datasets` and recall again with its UUID in `dataset_ids`. There is no
+  silent per-project-only search.
+- **Dataset scope:** `project-<repo-slug>` (lowercase letters, digits, hyphens)
+  for project work, `general` otherwise. Dataset is the access scope because
+  current MCP `recall` does not accept `node_name`/NodeSet filters; HTTP search
+  still supports them. NodeSets are tags on stored chunks: `project-<slug>`,
+  `kind-document`, `kind-decision`, `kind-constraint`, `kind-finding`,
+  `kind-dead-end`, etc.
+- **Attribution:** every stored item starts with `Agent:`, `Source:`, and (when
+  the original bytes are available) `Source-SHA256:`. The helper adds all three.
+- **No Markdown files in the workspace:** convert PDFs/DOCX/complex files with
+  Docling and store directly in Cognee. Never write parsed outputs or research
+  notes as `.md` files or archives.
+- **MCP notes:** for permanent memory, resolve/create the dataset, then call
+  `remember` with `dataset_id`, `node_set`, no `session_id`, and
+  `self_improvement: false` for routine notes. `remember` runs add + cognify.
+  Use sessions/`remember_turn` only for temporary conversation state.
+- **Documents and large extracts:** run the local helper:
+
+  ```bash
+  scripts/cognee/ingest.py <file-or-url> --project <repo-slug> --agent <agent-role>
+  # env defaults: COGNEE_URL=http://barsana/cognee, DOCLING_URL=http://barsana/docling
+  # API key: COGNEE_API_KEY env or ~/.config/opencode/secrets/cognee-memory-api-key
+  # --dataset overrides project-<slug>; --dry-run converts without storing
+  ```
+
+  It fetches/reads the original bytes once, computes SHA-256, calls Docling
+  `/v1/convert/file/async`, polls to success, prefixes attribution, posts
+  Markdown directly to Cognee `/api/v1/add` with NodeSets (`project-<slug>`,
+  `kind-document`, `source-docling`), then calls synchronous `/api/v1/cognify`
+  and reports the pipeline run ID/status. The Markdown stays in memory; no
+  intermediate file is written. MCP `remember` has a 10 MB upload limit; use the
+  helper for larger documents.
+- **Cloud failover notice:** Cognee uses `local-llm`, which fails over to
+  `opencode-go/hy4-flash` when Basalt fails or exceeds 300 seconds. Stored
+  content and extraction can therefore reach OpenCode Go and incur usage cost
+  during a local outage; keep `OC_API_KEY` only in `~/.bashrc` and avoid
+  storing secrets in memory. Traffic returns to Basalt once it is healthy.
+
+### PostgreSQL for future applications
+
+`postgres` is a shared utility server, not a Cognee-only database. Its only
+pre-existing objects are the `postgres` admin role/database and template
+databases. For another application, reuse the provisioner with its own values
+and a distinct database, role, and schema:
+
+```bash
+docker compose run --rm --no-deps \
+  -e APP_NAME=myapp -e APP_DB=myapp_db -e APP_ROLE=myapp_user \
+  -e APP_SCHEMA=myapp -e APP_VECTOR=1 -e APP_PASSWORD='<generate>' \
+  cognee-db-init
+```
+
+The provisioner is idempotent and enforces the same lockdown (admin-owned DB,
+non-admin role, schema ownership, `search_path`, no `CREATE` on DB/public,
+optional `vector` in the app schema, connection limits). Cognee is the one
+exception: it gets `CREATE` on its own `cognee_db` for per-dataset `ds_*`
+schemas, `APP_SEARCH_PATH="cognee, public"`, and `vector` in `public` with
+`USAGE` only so `pgvector_shared` can resolve `halfvec`; it still has no
+`CREATE` on `public`, cannot create databases/roles, and creates no tables in
+`public`. Applications connect from the host through `127.0.0.1:5432`/SSH
+tunnel; add a Compose service network and its own env file for containerized
+apps. Do not reuse `cognee_user`, put objects in `public`, or mount ad-hoc init
+scripts into Postgres.
+
+Cognee's Postgres graph (`postgres_demo`) is a demo adapter: writes serialize
+behind a transaction-scoped advisory lock, reads are concurrent, and there is no
+raw Cypher or `NATURAL_LANGUAGE` search. Use `GRAPH_COMPLETION`,
+`HYBRID_COMPLETION`, `RAG_COMPLETION`, `CHUNKS`, etc. With
+`ENABLE_BACKEND_ACCESS_CONTROL=true` (required for dataset-scoped search),
+`VECTOR_DATASET_DATABASE_HANDLER=pgvector_shared` and
+`GRAPH_DATASET_DATABASE_HANDLER=postgres_graph_shared` put each dataset's
+vector/graph tables in its own `ds_<dataset_id>` schema inside `cognee_db`.
+Moving to Neo4j is a deliberate later decision, not part of the Postgres-only
+design.
 
 ## Credits
 
