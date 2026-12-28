@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Basalt v0.10.0 container entrypoint for Mistral 5 Nano on the DGX Spark GB10.
+# Basalt v0.11.0 container entrypoint for Mistral 5 Nano on the DGX Spark GB10.
 #
 # It turns the small, validated set of Compose environment variables into the
 # `basalt serve` command line, then execs the launcher so the engine stays PID 1
@@ -7,7 +7,7 @@
 #
 # Deliberately not configurable here:
 #   * --spec is omitted, keeping Mistral 5's pack default MTP drafter (--spec 4).
-#   * --kv-pool must stay `on`: v0.10.0 refuses N|full for Mistral 5 because
+#   * --kv-pool must stay `on`: Mistral 5 refuses N|full because
 #     the pool holds one conversation of the full context plus slot states.
 #   * --vision must be `dynamic`: Mistral 5 refuses `cpu` and the GPU sidecar.
 #   * Legacy fork options (--parallel, --slot-full-context, UMA flags, lossy
@@ -33,7 +33,7 @@ for legacy in \
     BASALT_BUILD_JOBS
 do
     if printenv "$legacy" >/dev/null 2>&1; then
-        die "${legacy} belongs to the legacy Basalt fork and is not supported by Basalt v0.10.0; remove it"
+        die "${legacy} belongs to the legacy Basalt fork and is not supported by Basalt v0.11.0; remove it"
     fi
 done
 
@@ -82,7 +82,7 @@ kv_pool="${BASALT_KV_POOL:-on}"
 case "$kv_pool" in
     on) ;;
     full|*[0-9]*)
-        die "BASALT_KV_POOL must be on: Basalt v0.10.0 refuses N|full for Mistral 5 (the pool holds one full-context conversation plus slot states)" ;;
+        die "BASALT_KV_POOL must be on: Mistral 5 refuses N|full (the pool holds one full-context conversation plus slot states)" ;;
     *) die "BASALT_KV_POOL must be on, not '${kv_pool}'" ;;
 esac
 

@@ -1,13 +1,13 @@
 # syntax=docker/dockerfile:1
-# Official Cognee UI 1.6.19 rebuilt with basePath=/cognee/ui so the Next.js
+# Official Cognee UI 1.6.21 rebuilt with basePath=/cognee/ui so the Next.js
 # app, its /_next/static assets, and its router links work under Caddy's
 # canonical /cognee/ui/ path. The published cognee/cognee-ui image bakes a
 # root basePath, so it cannot be mounted on a subpath without a rebuild.
 # Source archive and Node base image are pinned by SHA-256.
 
 ARG NODE_IMAGE=node:22-alpine@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914
-ARG COGNEE_VERSION=1.6.19
-ARG COGNEE_ARCHIVE_SHA256=df7f745444bd07b79e4f735e6a10713e91c6537d41e8e673b2b08b386b1d24c0
+ARG COGNEE_VERSION=1.6.21
+ARG COGNEE_ARCHIVE_SHA256=632a3e99aeacc41f06fb931386f093bd9e180d0e491745d00f6891fb7ae3a8dd
 ARG UI_BASE_PATH=/cognee/ui
 
 FROM ${NODE_IMAGE} AS source

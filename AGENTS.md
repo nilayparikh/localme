@@ -43,7 +43,7 @@ These are the current design constraints. Treat them as load-bearing.
    engine-qualified ID. GoModel redirects that name to the `basalt` provider.
    The `basalt` provider serves the same unqualified name.
 
-3. **Basalt v0.10.0 serving Mistral 5 Nano is the only bundled local chat
+3. **Basalt v0.11.0 serving Mistral 5 Nano is the only bundled local chat
    generation engine.**
    Plain `docker compose up -d` starts Basalt (cold boot starts it before the
    other services). There is no alternate local chat engine block and no engine
@@ -160,7 +160,7 @@ These are the current design constraints. Treat them as load-bearing.
     generation engine beside Basalt. Fall back to 256K only if 384K is not
     viable; update the GoModel `context_window` when changing the context.
 
-17. **Mistral 5 on Basalt v0.10.0 has a fixed serving shape.**
+17. **Mistral 5 on Basalt v0.11.0 has a fixed serving shape.**
     `BASALT_MAX_CONTEXT` defaults to `393216` (384K), `BASALT_MAX_RUNNING` to
     `2`, `BASALT_KV` to `fp8` (or `int8`), `BASALT_KV_POOL` must be `on`,
     `BASALT_VISION` must be `dynamic`, and `BASALT_MEDIA_CACHE=true`.
@@ -169,7 +169,7 @@ These are the current design constraints. Treat them as load-bearing.
     and disk. Legacy fork settings and lossy routing flags are rejected. See
     [Basalt engine](#5-basalt-engine).
 
-18. **Basalt v0.10.0 is wrapped from the official prebuilt release archive.**
+18. **Basalt v0.11.0 is wrapped from the official prebuilt release archive.**
     Do not compile Basalt or CUDA locally. `docker/basalt/Dockerfile` pins the
     official arm64/sm_121 archive, `uv`, and the CUDA runtime base by checksum.
     The runtime omits FFmpeg because Mistral 5 Nano supports images only, runs
@@ -249,8 +249,8 @@ These are the current design constraints. Treat them as load-bearing.
     backend as the admin role or put application credentials in `.env`.
 
 24. **Cognee runs as a backend plus a same-origin UI on the server; MCP stays local.**
-    `cognee/cognee:1.6.19` (pinned by digest) is the only Cognee backend
-    container, and `cognee-ui` serves the official 1.6.19 frontend rebuilt with
+    `cognee/cognee:1.6.21` (pinned by digest) is the only Cognee backend
+    container, and `cognee-ui` serves the official 1.6.21 frontend rebuilt with
     `basePath=/cognee/ui` (`docker/cognee-ui/Dockerfile`). Neither publishes a
     host port, and there is no `cognee-mcp` service. Caddy exposes
     `http://<host>/cognee/api/v1/*`, `/cognee/health`, and `/cognee/ui`,
@@ -278,7 +278,7 @@ These are the current design constraints. Treat them as load-bearing.
     `cognee_db`/`cognee_user`. Relational/auth tables stay in schema `cognee`,
     and each dataset gets its own `ds_<dataset_id>` schema for vector and graph
     tables inside `cognee_db`. **`ENABLE_BACKEND_ACCESS_CONTROL=true` is required**
-    in Cognee 1.6.19 for dataset-scoped vector search: with it off, Cognee runs
+    in Cognee 1.6.x (validated on 1.6.19) for dataset-scoped vector search: with it off, Cognee runs
     search without dataset context and one dataset's `recall` can return another
     dataset's chunks. All datasets are owned by the one default user, so
     agents still recall across projects by omitting `dataset_ids`; authentication
@@ -402,7 +402,7 @@ Path rules:
   so stock OpenAI clients work at `http://<host>/v1`.
 - Bare `/basalt` redirects `308` to `/basalt/` so the dashboard's relative
   URLs resolve. The dashboard proxies only assets, health, and key-protected
-  read-only data endpoints from the Basalt v0.10.0 server; Basalt's model API
+  read-only data endpoints from the Basalt v0.11.0 server; Basalt's model API
   and mutating controls are deliberately not proxied.
 - Bare `/docling` redirects `308` to `/docling/ui/`. The trailing slash matters.
 - `/vllm/*` is not the client path. It bypasses GoModel keys and allowlists,
@@ -443,7 +443,7 @@ Network exposure:
 
 - Linux Arm64 host, specifically a DGX Spark GB10 (compute capability 12.1).
 - NVIDIA GPU and driver with a working `nvidia-smi`, plus Docker GPU support.
-  The Basalt v0.10.0 archive requires CUDA 13 and driver `>= 580.95.05`; the
+  The Basalt v0.11.0 archive requires CUDA 13 and driver `>= 580.95.05`; the
   runtime base is `nvidia/cuda:13.0.2-runtime-ubuntu24.04`.
 - Docker Engine 20.10+ with Compose v2; the file uses `host-gateway` and GPU
   device reservations.
@@ -624,22 +624,22 @@ an env list replaces the YAML list and drops metadata.
 `LOCAL_ENGINE` is retired; remove it from old `.env` files. There is no local
 engine switch.
 
-#### Basalt v0.10.0 (Mistral 5 Nano)
+#### Basalt v0.11.0 (Mistral 5 Nano)
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `BASALT_IMAGE` | No | Local image tag. Default `localme/basalt:0.10.0`; build with `docker compose build basalt`. |
+| `BASALT_IMAGE` | No | Local image tag. Default `localme/basalt:0.11.0`; build with `docker compose build basalt`. |
 | `BASALT_CUDA_TAG` | No | CUDA runtime base tag. Default `13.0.2` (`nvidia/cuda:13.0.2-runtime-ubuntu24.04`). |
-| `BASALT_VERSION` | No | Official Basalt release version. Default `0.10.0`. |
-| `BASALT_COMMIT` | No | Release commit recorded in the image label. Default `a4cfc94f798402d9895a55a68fdd3fafcc6ec429`. |
-| `BASALT_ARCHIVE_SHA256` | No | SHA-256 of `basalt-v0.10.0-linux-arm64.tar.gz`. Default `990e5b1fca0d971cc3c59ab9aca50104a191e9641bcc100cc43fb10123e541f7`. |
+| `BASALT_VERSION` | No | Official Basalt release version. Default `0.11.0`. |
+| `BASALT_COMMIT` | No | Release commit recorded in the image label. Default `14a54d72362ff3c92d15acc19fd3054cf20bc3b6`. |
+| `BASALT_ARCHIVE_SHA256` | No | SHA-256 of `basalt-v0.11.0-linux-arm64.tar.gz`. Default `bb0a8b880d118b54238ae6a092bdcb74f05839545360c92849776731c3321bdb`. |
 | `BASALT_MODEL_HOST_DIR` | No | Host directory containing the `.basalt` pack. Default `$HOME/models/basalt`; mounted read-only at `/models`. |
 | `BASALT_MODEL_FILE` | No | Pack file name. Default `Mistral-5-Nano-Preview-MXFP4.basalt`. Must be a plain file name, not a path. |
 | `BASALT_MODEL_ALIAS` | No | Served model ID. Defaults to `LOCAL_MODEL_ALIAS` (`local-llm`). Keep both identical. |
 | `BASALT_MAX_CONTEXT` | No | Context per slot. Default `393216` (384K). Fallback `262144` (256K) only if 384K is not viable. |
 | `BASALT_MAX_RUNNING` | No | Concurrent running requests, `1..64`. Default `2`. |
 | `BASALT_KV` | No | KV storage: `fp8` (default) or `int8` for Mistral 5 Nano. |
-| `BASALT_KV_POOL` | No | Must be `on`. Basalt v0.10.0 refuses `N`/`full` for Mistral 5; `--kv-pool on` grows the single full-context pool as needed. |
+| `BASALT_KV_POOL` | No | Must be `on`. Basalt v0.11.0 refuses `N`/`full` for Mistral 5; `--kv-pool on` grows the single full-context pool as needed. |
 | `BASALT_VISION` | No | Must be `dynamic`; Mistral 5 Nano supports images only and refuses other vision modes. |
 | `BASALT_MEDIA_CACHE` | No | `true` (default) enables the in-memory image embedding cache for dynamic vision. |
 | `BASALT_PROMPT_CACHE` | No | Conversation prompt checkpoints to keep. Default `6`. |
@@ -655,7 +655,7 @@ Legacy fork variables are rejected by the entrypoint and must be removed:
 `BASALT_PARALLEL`, `BASALT_SLOT_FULL_CONTEXT`, `BASALT_UMA_CF`,
 `BASALT_UMA_CAP_GIB`, `BASALT_KV_RESIDENT`, `BASALT_BUILD_REPO`,
 `BASALT_BUILD_COMMIT`, and `BASALT_BUILD_JOBS`. There is no `BASALT_UMA_CF=1`
-requirement in v0.10.0, and `BASALT_KV=q4_0` is not valid for Mistral 5.
+requirement in v0.11.0, and `BASALT_KV=q4_0` is not valid for Mistral 5.
 
 #### Local embeddings
 
@@ -715,7 +715,7 @@ requirement in v0.10.0, and `BASALT_KV=q4_0` is not valid for Mistral 5.
 | `LOG_FORMAT` | No | `text` (default) or `json`. |
 | `TZ` | No | Container timezone. Default `UTC`. |
 | `POSTGRES_PORT` | No | Loopback host port for shared PostgreSQL. Default `5432`. |
-| `GOMODEL_IMAGE`, `POSTGRES_IMAGE`, `COGNEE_IMAGE`, `COGNEE_UI_IMAGE` | No | Optional image overrides; defaults pin the multi-arch digests of `enterpilot/gomodel`, `pgvector/pgvector:1.0.0-pg17`, and `cognee/cognee:1.6.19`; `COGNEE_UI_IMAGE` defaults to the locally built `localme/cognee-ui:1.6.19`. |
+| `GOMODEL_IMAGE`, `POSTGRES_IMAGE`, `COGNEE_IMAGE`, `COGNEE_UI_IMAGE` | No | Optional image overrides; defaults pin the multi-arch digests of `enterpilot/gomodel`, `pgvector/pgvector:1.0.0-pg17`, and `cognee/cognee:1.6.21`; `COGNEE_UI_IMAGE` defaults to the locally built `localme/cognee-ui:1.6.21`. |
 | `COGNEE_UI_BACKEND_URL` | No | Browser-reachable backend base URL injected into `cognee-ui` (`COGNEE_BACKEND_URL`). Default `http://barsana/cognee`; must share the UI's origin for cookie auth. |
 
 #### PostgreSQL and Cognee
@@ -733,7 +733,7 @@ contains only `POSTGRES_PASSWORD` for the cluster admin. `.env.cognee` (mode
 | `FASTAPI_USERS_JWT_SECRET`, `FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET`, `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET` | Recommended | Stable auth secrets so login/API-key sessions survive backend restarts. |
 | `LLM_API_KEY`, `EMBEDDING_API_KEY` | Yes | The same GoModel managed key (`cognee-backend`), allowlisted only for `local-llm` and `llama-cpp/qwen3-embedding-4b`. Never the GoModel master key. |
 | `DB_PROVIDER`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USERNAME`, `VECTOR_DB_*`, `GRAPH_DATABASE_*` | Yes | All point at `postgres:5432`, `cognee_db`, `cognee_user`; `VECTOR_DB_PROVIDER=pgvector`, `VECTOR_DATASET_DATABASE_HANDLER=pgvector_shared`; `GRAPH_DATABASE_PROVIDER=postgres_demo`, `GRAPH_DATASET_DATABASE_HANDLER=postgres_graph_shared`; `CACHE_BACKEND=postgres`. Explicit connections avoid implicit fallback warnings. |
-| `ENABLE_BACKEND_ACCESS_CONTROL`, `REQUIRE_AUTHENTICATION` | Yes | `true` / `true`: per-dataset context isolation with one shared default user; authentication required for API/UI/MCP. Do **not** turn access control off: Cognee 1.6.19 then skips dataset context and dataset-scoped vector searches leak across projects. |
+| `ENABLE_BACKEND_ACCESS_CONTROL`, `REQUIRE_AUTHENTICATION` | Yes | `true` / `true`: per-dataset context isolation with one shared default user; authentication required for API/UI/MCP. Do **not** turn access control off: Cognee 1.6.x (validated on 1.6.19) then skips dataset context and dataset-scoped vector searches leak across projects. |
 | `AUTH_TOKEN_COOKIE_SECURE` | Yes for HTTP LAN | `false` so the same-origin UI login/refresh cookies work over plain HTTP port `80`. |
 | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_ENDPOINT`, `LLM_MAX_CONCURRENT_REQUESTS` | Yes | `custom`, `openai/local-llm`, `http://gomodel:8080/gomodel/v1`, `2`. |
 | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_ENDPOINT`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_MAX_COMPLETION_TOKENS`, `EMBEDDING_ENCODING_FORMAT`, `EMBEDDING_BATCH_SIZE` | Yes | `openai_compatible`, `llama-cpp/qwen3-embedding-4b`, `http://gomodel:8080/gomodel/v1`, `2560`, `4096`, `float`, `8`. |
@@ -910,22 +910,22 @@ error; keep the list to models that actually respond.
 
 ## 5. Basalt engine
 
-Basalt v0.10.0 (`a4cfc94f798402d9895a55a68fdd3fafcc6ec429`, released
-2026-12-19) is the only bundled local engine. It serves **Mistral 5 Nano** from
+Basalt v0.11.0 (`14a54d72362ff3c92d15acc19fd3054cf20bc3b6`, released
+2026-12-23) is the only bundled local engine. It serves **Mistral 5 Nano** from
 the `Mistral-5-Nano-Preview-MXFP4.basalt` pack. It publishes no host port;
 GoModel reaches it at `basalt:8080/v1`.
 
 ### Why this pin and wrapper
 
 Upstream publishes a prebuilt Arm64 release archive for `sm_121`, but no
-container image. The official archive is `basalt-v0.10.0-linux-arm64.tar.gz`:
+container image. The official archive is `basalt-v0.11.0-linux-arm64.tar.gz`:
 
-- Size: `100,219,145` bytes.
-- SHA-256: `990e5b1fca0d971cc3c59ab9aca50104a191e9641bcc100cc43fb10123e541f7`.
+- Size: `108,422,552` bytes.
+- SHA-256: `bb0a8b880d118b54238ae6a092bdcb74f05839545360c92849776731c3321bdb`.
 - Built for `sm_121` with CUDA `13.0.2`; minimum NVIDIA driver `580.95.05`.
 
 This replaces the legacy `dingzhao100/basalt-arm-sm121-dgxspark` fork pin
-(`3bb4f956`) and its Qwen 3.8 Flash Next setup. Upstream v0.10.0 has the flags
+(`3bb4f956`) and its Qwen 3.8 Flash Next setup. Upstream v0.11.0 has the flags
 and packaging this stack needs, so the wrapper image compiles nothing:
 
 - `nvidia/cuda:13.0.2-runtime-ubuntu24.04` supplies cuBLAS 13, glibc 2.38,
@@ -965,7 +965,7 @@ to the reviewed pins (`BASALT_VERSION`, `BASALT_COMMIT`,
 moving versions. Verify the result:
 
 ```bash
-docker run --rm --entrypoint basalt localme/basalt:0.10.0 --version
+docker run --rm --entrypoint basalt localme/basalt:0.11.0 --version
 ```
 
 After the model file is present, run the doctor preflight (it checks the
@@ -1003,7 +1003,7 @@ writable volume.
 | `--max-context` | `393216` | Approved 384K context target. |
 | `--max-running` | `2` | Two concurrent request slots; the rest queue as the pool has room. |
 | `--kv` | `fp8` | Mistral 5 compressed-attention default; `int8` is the alternative. |
-| `--kv-pool` | `on` | v0.10.0 refuses `N`/`full` for Mistral 5: the pool holds one conversation of the context and the slots' state; no floor. |
+| `--kv-pool` | `on` | v0.11.0 refuses `N`/`full` for Mistral 5: the pool holds one conversation of the context and the slots' state; no floor. |
 | `--vision` | `dynamic` | Mistral 5 Nano supports images only, and `dynamic` encodes inside the engine. `cpu`/GPU sidecar modes are refused for this model. |
 | `--media-cache` | on | Reuses in-memory image embeddings with dynamic vision. |
 | `--prompt-cache` | `6` | Keeps six prompt checkpoints per conversation for prefix reuse. |
@@ -1438,7 +1438,7 @@ Public tunnel traffic uses HTTPS to Cloudflare and plain HTTP from
 - `/gomodel/*` proxies to GoModel.
 - `/basalt/*` proxies only dashboard assets, health, and key-protected read-only
   data/status endpoints; Basalt's model API and mutating controls are not
-  proxied. This includes the v0.10.0 dashboard's relative `web/`, `fonts/`,
+  proxied. This includes the v0.11.0 dashboard's relative `web/`, `fonts/`,
   `api/state/stream`, `api/monitor`, `api/logs`, `props`, and `v1/status`
   routes used by the console.
 - `/vllm/*` strips the prefix and proxies to `CADDY_VLLM_UPSTREAM`
@@ -1511,7 +1511,7 @@ remote address; use Cloudflare Access/rules for public-client identity.
   the tunnel.
 - **Cognee backend and UI are on the server; MCP is local.** There is no
   `cognee-mcp` container, extra hostname, or published Cognee host port.
-  The UI is built from the official 1.6.19 frontend with `basePath=/cognee/ui`
+  The UI is built from the official 1.6.21 frontend with `basePath=/cognee/ui`
   and no DB/env secrets; it calls the backend same-origin at
   `http://<host>/cognee`. Caddy rewrites the `/api/` `Location` headers and the
   `auth_token_refresh` cookie path under `/cognee`. MCP is a local `uvx` stdio
@@ -1817,9 +1817,10 @@ docker run --rm -v localme_basalt_data:/data alpine chown -R 1000:1000 /data
    ```
 
    Expect `Registered tunnel connection` lines and a Healthy tunnel in
-   Cloudflare. Allow outbound TCP **and** UDP `7844` in the host firewall: this
-   host currently reports degraded transport with TCP 7844 blocked and runs on
-   QUIC only. No router port forwarding is needed.
+   Cloudflare. Allow outbound TCP **and** UDP `7844` in the host firewall;
+   cloudflared 2026.12.2's precheck reports both TCP (HTTP/2) and UDP (QUIC)
+   7844 passing on this host, with QUIC as the primary protocol. No router
+   port forwarding is needed.
 5. Before relying on the public hostname, protect the full Caddy surface:
    use Cloudflare Access for `/gomodel/*`, `/basalt/*`, and `/docling/*`; set
    `DOCLING_API_KEY` in `.env` and recreate `docling-serve` if Docling is
@@ -1838,8 +1839,8 @@ docker compose pull
 docker compose up -d --wait --wait-timeout 1800
 ```
 
-GoModel follows `enterpilot/gomodel:latest`. Basalt is built locally from the
-official v0.10.0 release archive pin in `docker/basalt/Dockerfile`; rebuild it
+GoModel is pinned by digest (`GOMODEL_IMAGE` override available). Basalt is built locally from the
+official v0.11.0 release archive pin in `docker/basalt/Dockerfile`; rebuild it
 with `docker compose build basalt` after changing `BASALT_VERSION`,
 `BASALT_ARCHIVE_SHA256`, the `uv` pin, or the Dockerfile. `qwen-embed` is built
 locally from pinned llama.cpp; rebuild it with `docker compose build qwen-embed`
@@ -2255,7 +2256,7 @@ under load. If experts spill or memory is below the floor, see
 | `basalt` container is restarting | Model missing/unreadable, legacy env var rejection, port conflict, CUDA/cuBLAS mismatch, or OOM | Check `docker compose logs --tail=200 basalt`. Run `basalt doctor`; remove legacy `BASALT_*`; confirm `nvidia-smi` and model path. |
 | `basalt-entrypoint: model is not readable: /models/...` | Wrong `BASALT_MODEL_HOST_DIR` or `BASALT_MODEL_FILE` | Put the pack at the expected host path or set both variables; the mount is read-only. |
 | `basalt-entrypoint: BASALT_KV must be fp8 or int8` | `q4_0` or an old fork KV value was requested | Use `fp8` (default) or `int8` for Mistral 5 Nano. |
-| `basalt-entrypoint: BASALT_KV_POOL must be on` | `N` or `full` was requested | Set `BASALT_KV_POOL=on`; v0.10.0 refuses N\|full for Mistral 5 because the pool holds one full-context conversation plus slot state. |
+| `basalt-entrypoint: BASALT_KV_POOL must be on` | `N` or `full` was requested | Set `BASALT_KV_POOL=on`; v0.11.0 refuses N\|full for Mistral 5 because the pool holds one full-context conversation plus slot state. |
 | `basalt-entrypoint: BASALT_VISION must be dynamic` | `cpu` or a GPU sidecar was requested | Set `BASALT_VISION=dynamic`; Mistral 5 Nano is image-only. |
 | `basalt-entrypoint: ... belongs to the legacy Basalt fork` | Old fork env vars (`BASALT_PARALLEL`, `BASALT_UMA_CF`, `BASALT_BUILD_*`, etc.) are still present | Remove them from `.env` or overrides and recreate Basalt. |
 | Permission error writing `/data` or `~/.cache/basalt` | `basalt_data` was created with another UID, or the mount is wrong | `docker run --rm -v localme_basalt_data:/data alpine chown -R 1000:1000 /data`, then recreate Basalt. |
@@ -2285,7 +2286,7 @@ under load. If experts spill or memory is below the floor, see
 | Vision request fails on an `http(s)` image URL | Remote URL fetching is not enabled through GoModel to Basalt | Send the image as a `data:image/...;base64,...` URL; image-only for Mistral 5 Nano. |
 | Vision request fails on video input | Mistral 5 Nano is image-only and the image has no FFmpeg | Use images, not video. Do not add FFmpeg unless deliberately changing the wrapper/model policy. |
 | Dashboard loads but data requests fail | Not logged in, or the master key is wrong | Log in with `GOMODEL_MASTER_KEY`. Admin API calls need `Authorization: Bearer <master-key>`. Basalt protected data views need `BASALT_API_KEY`. |
-| `/basalt/` was cached from an older image or assets 404 | Wrong URL missing trailing slash, or old/unbuilt image | Use `http://<host>/basalt/`; rebuild/recreate Basalt; check `config/caddy/Caddyfile` routes the v0.10.0 dashboard endpoints. |
+| `/basalt/` was cached from an older image or assets 404 | Wrong URL missing trailing slash, or old/unbuilt image | Use `http://<host>/basalt/`; rebuild/recreate Basalt; check `config/caddy/Caddyfile` routes the v0.11.0 dashboard endpoints. |
 | `.env` changes have no effect | The container was restarted instead of recreated | Run `docker compose up -d --force-recreate gomodel caddy` (and the affected service). |
 | Port `8080` already in use on the host | Another service owns the loopback fallback port | Change `GOMODEL_PORT` in `.env`, then recreate GoModel. |
 | A model shows under Models but not under Chat/Audio | The model has no `modes` metadata: it is absent from the ai-model-list catalog and its id matches no heuristic token | Declare `metadata: modes: [chat]` or `[audio_transcription]` on its entry in `config/gomodel/config.yaml`, then `docker compose up -d --force-recreate gomodel`. Note that an env `<PROVIDER>_MODELS` list shadows the file's model list and drops its metadata. |
@@ -2318,7 +2319,7 @@ under load. If experts spill or memory is below the floor, see
 | `/cognee/*` reachable from the public tunnel hostname | Catch-all Caddy site also serves the LAN path | Add a Cloudflare edge rule blocking `/cognee/*` (and ideally `/v1` Access policy as needed). Caddy's `remote_ip` guard cannot tell `cloudflared` from LAN. |
 | Tables appeared in schema `public` or `cognee_user` can create objects there | Provisioner not run, wrong role, or manual SQL | Run `docker compose run --rm cognee-db-init`; verify role attributes/privileges (`rolsuper/createdb/createrole = f`, `rolconnlimit=24`) and `has_schema_privilege(...,'public','CREATE') = f`. Never grant `CREATE` on `public` or run Cognee as `postgres`. |
 | `vector` extension in `cognee` or missing, or `type "halfvec" does not exist` during cognify | Database initialized with old settings, or `cognee_user` lacks `USAGE` on `public` | Cognee's `pgvector_shared` handlers pin `search_path = ds_<id>, public`, so `vector`/`halfvec` must be in `public` and `cognee_user` needs `USAGE` (not `CREATE`) on `public`. Re-run `docker compose run --rm cognee-db-init` with the current provisioner; verify `pg_extension.extnamespace` and `has_schema_privilege('cognee_user','public','USAGE') = t`. |
-| Dataset-scoped `recall` returns chunks from other datasets | `ENABLE_BACKEND_ACCESS_CONTROL=false` (Cognee 1.6.19 skips dataset context) | Keep `ENABLE_BACKEND_ACCESS_CONTROL=true`, `VECTOR_DATASET_DATABASE_HANDLER=pgvector_shared`, and `GRAPH_DATASET_DATABASE_HANDLER=postgres_graph_shared`; recreate `cognee`. Never disable access control to reduce token overhead on this stack. |
+| Dataset-scoped `recall` returns chunks from other datasets | `ENABLE_BACKEND_ACCESS_CONTROL=false` (Cognee 1.6.x skips dataset context) | Keep `ENABLE_BACKEND_ACCESS_CONTROL=true`, `VECTOR_DATASET_DATABASE_HANDLER=pgvector_shared`, and `GRAPH_DATASET_DATABASE_HANDLER=postgres_graph_shared`; recreate `cognee`. Never disable access control to reduce token overhead on this stack. |
 | `cognify` fails with `UndefinedObjectError: type "halfvec" does not exist` | `cognee_user` lacks USAGE on `public` or vector not in `public` | Re-run provisioning; check `SET search_path = ds_<dataset>, public; SELECT 'halfvec'::regtype` as `cognee_user`. |
 | Cognee image starts then exits; logs mention tokenizer `llama-cpp/qwen3-embedding-4b is not a local folder` | Benign local embedding alias tokenizer fallback to TikToken | Ignore the warning; embeddings still resolve through GoModel with 2560 dimensions. It is not a database or model connection failure. |
 | Cognee extraction is slow or switches to `opencode-go` | Basalt's two slots are busy with agent chat or a local attempt exceeded 300s; `local-llm` fails over to `opencode-go/hy4-flash` | Expected local-first tradeoff. Reduce concurrent load or wait for Basalt; `session_affinity: false` returns requests to Basalt once healthy. Watch cloud usage/cost, since Cognee content may leave the machine on failover. |
@@ -2368,7 +2369,7 @@ under load. If experts spill or memory is below the floor, see
 | `DOCLING_IMAGE`, `DOCLING_DEVICE`, or Docling defaults | README/AGENTS Docling notes and the GPU fallback. Recreate `docling-serve`. |
 | Logging policy in `config.yaml` | Confirm vectors and audio are still excluded from SQLite. Recreate `gomodel`. |
 | `TUNNEL_TOKEN` / `.env.cloudflare` | Never add it to `.env`. Rotate in Cloudflare if exposed, keep the file mode `600`, and recreate `cloudflared`. Recreate `gomodel` too if the token ever sat in `.env`. |
-| `cloudflared` image, command, or network | Keep it outbound-only, no host ports, `--no-autoupdate`, and only on `tunnel` with Caddy. Current image pin: `cloudflare/cloudflared:2026.12.0`. Recreate `cloudflared`. |
+| `cloudflared` image, command, or network | Keep it outbound-only, no host ports, `--no-autoupdate`, and only on `tunnel` with Caddy. Current image pin: `cloudflare/cloudflared@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4` (2026.12.2). Recreate `cloudflared`. |
 | Caddy networks or `tunnel` network | Only Caddy and cloudflared may share `tunnel`; recreate Caddy and cloudflared. Keep Caddy's Docker subnet inside `CADDY_ALLOWED_NETWORKS`. If the `openai.barsana.internal` alias changes, update the Cloudflare route origin and recreate Caddy. |
 | Cloudflare public or private-hostname route | Service URL must be `http://caddy:80` (or `http://openai.barsana.internal:80`); configure Access for admin/Docling paths and block `/vllm/*` and `/cognee/*`; update README/AGENTS verification hostname examples. No container recreate needed for dashboard route changes. |
 | `.env.example` defaults | Keep aligned with Compose defaults and README/AGENTS counts. |
@@ -2420,6 +2421,8 @@ under load. If experts spill or memory is below the floor, see
 | 2026-12-28 | Convert the single `local-llm` virtual model itself to `strategy: failover` (`basalt/local-llm` → `opencode-go/hy4-flash`, 300s per attempt, `session_affinity: false`); manage `OC_API_KEY` in `~/.bashrc`, mapped by Compose to `OPENCODE_GO_API_KEY`, and remove the cloud key from `.env` | User provided a working OpenCode Go key in `~/.bashrc` (verified 200 on `hy4-flash`) and asked for failover on the one shared alias rather than adding another virtual model. All `local-llm` clients including Cognee can now fail over to Hy4.1 flash on local outage/timeout, so prompts and memory content may reach OpenCode Go and incur usage cost; `session_affinity: false` ensures traffic returns to Basalt as soon as it recovers. |
 | 2026-12-28 | Replace the Markdown archive design with direct Cognee storage: no workspace `.md`, datasets `project-<slug>`/`general`, attribution prefix `Agent:`/`Source:`/`Source-SHA256:`, cross-dataset recall, NodeSets as tags, local `ingest.py` helper; backups are `pg_dump` + `cognee_data` | User changed the requirement to keep no intermediate files and store parsed documents directly; cross-agent recall now happens across all datasets before work. Dataset scoping replaces NodeSet filtering unavailable in current MCP `recall`. |
 | 2026-12-28 | Add `cognee-ui` as an internal Docker service mapped to `http://<host>/cognee/ui`, rebuilding the pinned official 1.6.19 frontend with `basePath=/cognee/ui` and patched local-login redirects; rewrite Caddy `/api/` `Location` and `auth_token_refresh` `Set-Cookie` path under `/cognee`; restore `AUTH_TOKEN_COOKIE_SECURE=false` | User asked for a server-hosted UI on the canonical path with no published host port or extra hostname. An unpatched local `uvx` UI had `Session expired` because the refresh cookie `Path=/api/v1/auth` and hardcoded `/local-login` redirects were lost under the stripped Caddy prefix. Same-origin basePath + cookie rewrite keeps the UI, API, and MCP on one canonical `/cognee` path with no SSH tunnel. |
+| 2026-12-28 | Upgrade the pinned stack: Basalt v0.10.0 → v0.11.0 (archive `bb0a8b88…`, commit `14a54d72`, no flags removed, `.basalt` v2 and config v2 unchanged), GoModel `0.2.11` → `0.2.15`, Cognee backend + `cognee-ui` `1.6.19` → `1.6.21`, Docling Serve cu13 `a6bf63fc…` (1.41.0) → `0955a016…` (1.43.0), and `cloudflared` `2026.12.0` → `2026.12.2`; keep Caddy `2.11.9`, pgvector `1.0.0-pg17` (PG 17.12), NIM `1.5.1`, `alpine 3.21.10`, `cognee-mcp 1.0.1`, `qwen-tts 0.1.1`, and `nvidia-riva-client 2.29.0` | Upstream audit found all of the above behind; Basalt 0.11.0 gives ~40% faster Mistral 5 Nano writes on one card and Cognee 1.6.20/1.6.21 are fix-only with no migrations. Cold-started Basalt alone at 117 GiB `MemAvailable`; verified `basalt doctor`, zero expert spill, `52,570 MiB` in `nvidia-smi`, 384K/2-slot/vision/prompt-cache (`cache_n=3220`), ~38 GiB `MemAvailable` with the full stack idle, GoModel failover both ways, Cognee UI login/refresh, and Docling conversion. Skipped PostgreSQL 19 major (dump/restore, no need) and blanket Python bridge upgrades (`qwen-tts==0.1.1` pins `transformers==4.57.3`, `accelerate==1.12.0`). |
+
 Keep this table updated when a behavior or boundary changes. Docs-only commits
 do not need an entry unless they change an operating decision.
 
@@ -2427,7 +2430,7 @@ do not need an entry unless they change an operating decision.
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` | Basalt v0.10.0 (default, Mistral 5 Nano), `qwen-embed`, `nim-cache-init`, `nemotron-nim`, `asr-bridge`, `tts-bridge`, GoModel, `postgres`, `cognee-db-init`, `cognee` backend, `cognee-ui`, Docling Serve, Caddy, and `cloudflared`; named volumes, and private `tunnel` network |
+| `docker-compose.yml` | Basalt v0.11.0 (default, Mistral 5 Nano), `qwen-embed`, `nim-cache-init`, `nemotron-nim`, `asr-bridge`, `tts-bridge`, GoModel, `postgres`, `cognee-db-init`, `cognee` backend, `cognee-ui`, Docling Serve, Caddy, and `cloudflared`; named volumes, and private `tunnel` network |
 | `config/caddy/Caddyfile` | Unified port-80 edge, LAN allowlist, path routing, `/v1/*` rewrite into GoModel, `/cognee/api/v1/*` + `/cognee/health` with Location and auth-cookie path rewrites, and `/cognee/ui` passthrough |
 | `config/gomodel/config.yaml` | GoModel's Basalt, local-embedding, `nemotron-nim`, and `qwen3-tts` model lists, cloud allowlist/pricing, `local-llm`/`local-embeddings`/`local-asr`/`local-tts` redirects, and audio/embedding request-logging policies |
 | `scripts/postgres/provision-app.sh` | Generic idempotent per-application PostgreSQL/role/schema/extension provisioner |
@@ -2436,9 +2439,9 @@ do not need an entry unless they change an operating decision.
 | `config/opencode/AGENTS.md`, `config/opencode/opencode.jsonc.example` | Global memory instructions (symlinked to `~/.config/opencode/AGENTS.md`) and local MCP client config template |
 | `.env.postgres.example` | Template for the PostgreSQL cluster admin password (`.env.postgres`, mode 600) |
 | `.env.cognee.example` | Template for Cognee's backend config and DB/login/JWT/GoModel-key secrets (`.env.cognee`, mode 600) |
-| `docker/cognee-ui/Dockerfile`, `docker/cognee-ui/patch-base-path.js` | Pinned official Cognee UI 1.6.19 rebuild with `basePath=/cognee/ui` and patched local-login redirects; no DB secrets |
-| `docker/basalt/Dockerfile` | Basalt v0.10.0 official release-archive wrapper on CUDA 13.0.2 runtime, pinned archive + uv, system-Python venv |
-| `docker/basalt/entrypoint.sh` | Validates Mistral 5/v0.10.0 settings, rejects legacy fork vars, and builds the `basalt serve` command line |
+| `docker/cognee-ui/Dockerfile`, `docker/cognee-ui/patch-base-path.js` | Pinned official Cognee UI 1.6.21 rebuild with `basePath=/cognee/ui` and patched local-login redirects; no DB secrets |
+| `docker/basalt/Dockerfile` | Basalt v0.11.0 official release-archive wrapper on CUDA 13.0.2 runtime, pinned archive + uv, system-Python venv |
+| `docker/basalt/entrypoint.sh` | Validates Mistral 5/v0.11.0 settings, rejects legacy fork vars, and builds the `basalt serve` command line |
 | `docker/embed/Dockerfile` | Pinned Arm64/sm_121 llama.cpp build on CUDA 13.0.3, static llama/ggml libraries |
 | `docker/embed/entrypoint.sh` | Validates embedding settings and builds the `llama-server` command line |
 | `docker/asr-bridge/Dockerfile` | Python 3.12 slim + ffmpeg + pinned FastAPI/uvicorn/nvidia-riva-client for the NIM gRPC-to-OpenAI bridge |
@@ -2447,7 +2450,7 @@ do not need an entry unless they change an operating decision.
 | `docker/tts-bridge/Dockerfile` | CUDA 13.0.3 runtime + pinned `torch==2.9.1+cu130` and `qwen-tts==0.1.1` venv, ffmpeg, uid/gid 1000, read-only `/models` |
 | `docker/tts-bridge/requirements.txt` | Pinned Python dependencies for `tts-bridge` |
 | `docker/tts-bridge/app.py` | Qwen3-TTS 0.6B CustomVoice OpenAI-compatible `/v1/audio/speech`, `/v1/audio/voices`, `/v1/models`, and `/health` with internal bearer auth |
-| `.env.example` | Configuration template for GoModel, the providers, Basalt v0.10.0/Mistral 5, local embeddings, local ASR NIM, local TTS, Docling Serve, and Cloudflare Tunnel notes |
+| `.env.example` | Configuration template for GoModel, the providers, Basalt v0.11.0/Mistral 5, local embeddings, local ASR NIM, local TTS, Docling Serve, and Cloudflare Tunnel notes |
 | `.env.cloudflare.example` | Template for `.env.cloudflare` (tunnel token only; never commit the real file) |
 | `.dockerignore` | Keeps `.env`, `.env.*`, `.git`, models, and local artifacts out of the build context |
 | `.gitignore` | Ignores `.env`, `.env.*` (except `.env.example`, `.env.cloudflare.example`, `.env.postgres.example`, and `.env.cognee.example`), Python bytecode, and local artifacts |
@@ -2571,7 +2574,7 @@ MCP is a local stdio process launched by OpenCode from
   current stdio transport; with `auto` or `legacy` it can report that the
   initialize handshake is not accepted and disconnect the MCP server.
 - `uvx` resolves `cognee-mcp==1.0.1` (PyPI), which depends on Cognee 1.6.17 but
-  talks to the 1.6.19 backend over REST in API mode. It supports `remember`,
+  talks to the 1.6.21 backend over REST in API mode. It supports `remember`,
   `recall`, `list_datasets`, `create_dataset`, `forget`, sessions, and
   `node_set`. Pre-warm with
   `uvx --from cognee-mcp==1.0.1 cognee-mcp --help`; the first run downloads
@@ -2673,7 +2676,7 @@ design.
 - [GoModel](https://github.com/enterpilot/gomodel) - AI gateway and reverse proxy
 - [Caddy](https://github.com/caddyserver/caddy) - unified port-80 edge, LAN allowlist, and path routing
 - [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) - outbound-only remote access to Caddy
-- [Basalt](https://github.com/jesdga95/basalt) - local inference engine, official v0.10.0 release archive
+- [Basalt](https://github.com/jesdga95/basalt) - local inference engine, official v0.11.0 release archive
 - [uv](https://github.com/astral-sh/uv) - pinned Python environment builder used in the Basalt image
 - [Mistral 5 Nano Basalt pack](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) - `.basalt` model file
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) - local embedding server

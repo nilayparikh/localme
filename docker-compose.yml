@@ -20,7 +20,7 @@ name: localme
 
 services:
   gomodel:
-    image: ${GOMODEL_IMAGE:-enterpilot/gomodel@sha256:8f7e753d7c53bd5d11a3d76d33bb848643b200a3cb1500a2c31d20b44b670b8c}
+    image: ${GOMODEL_IMAGE:-enterpilot/gomodel@sha256:bc3b605990d66b1e07045554614d628e7cb3abc4e2033944ef6061baeeecbf45}
     container_name: localme-gomodel
     restart: unless-stopped
     ports:
@@ -211,7 +211,7 @@ services:
   # credentials; MCP has no DB connection. Caddy does not depend on Cognee
   # health, so a Cognee outage cannot block the inference stack.
   cognee:
-    image: ${COGNEE_IMAGE:-cognee/cognee:1.6.19@sha256:7c88ad8f01c5617f795aa4ed31e212f9508a3ec7d2dca3072bab7888fda25dba}
+    image: ${COGNEE_IMAGE:-cognee/cognee:1.6.21@sha256:640181230ae367293a735a2eae5ce6b1c31eac8260c65aee08266db8d47b8c27}
     container_name: localme-cognee
     restart: unless-stopped
     env_file:
@@ -249,20 +249,20 @@ services:
         max-size: "20m"
         max-file: "3"
 
-  # Cognee UI, built from the official 1.6.19 frontend with basePath=/cognee/ui
+  # Cognee UI, built from the official 1.6.21 frontend with basePath=/cognee/ui
   # so its assets and router links work under Caddy's canonical subpath.
   # No host port, no env_file (no DB credentials), no Caddy dependency on its
   # health: a UI outage does not block the API or inference stack.
   cognee-ui:
-    image: ${COGNEE_UI_IMAGE:-localme/cognee-ui:1.6.19}
+    image: ${COGNEE_UI_IMAGE:-localme/cognee-ui:1.6.21}
     container_name: localme-cognee-ui
     restart: unless-stopped
     build:
       context: .
       dockerfile: docker/cognee-ui/Dockerfile
       args:
-        COGNEE_VERSION: "1.6.19"
-        COGNEE_ARCHIVE_SHA256: df7f745444bd07b79e4f735e6a10713e91c6537d41e8e673b2b08b386b1d24c0
+        COGNEE_VERSION: "1.6.21"
+        COGNEE_ARCHIVE_SHA256: 632a3e99aeacc41f06fb931386f093bd9e180d0e491745d00f6891fb7ae3a8dd
         UI_BASE_PATH: /cognee/ui
     environment:
       TZ: ${TZ:-UTC}
@@ -292,7 +292,7 @@ services:
   # Basalt publishes no host port. GoModel reaches it at basalt:8080 on the
   # Compose network, and clients use the exact local-llm alias.
   basalt:
-    image: ${BASALT_IMAGE:-localme/basalt:0.10.0}
+    image: ${BASALT_IMAGE:-localme/basalt:0.11.0}
     container_name: localme-basalt
     restart: unless-stopped
     build:
@@ -300,9 +300,9 @@ services:
       dockerfile: docker/basalt/Dockerfile
       args:
         CUDA_TAG: ${BASALT_CUDA_TAG:-13.0.2}
-        BASALT_VERSION: ${BASALT_VERSION:-0.10.0}
-        BASALT_COMMIT: ${BASALT_COMMIT:-a4cfc94f798402d9895a55a68fdd3fafcc6ec429}
-        BASALT_ARCHIVE_SHA256: ${BASALT_ARCHIVE_SHA256:-990e5b1fca0d971cc3c59ab9aca50104a191e9641bcc100cc43fb10123e541f7}
+        BASALT_VERSION: ${BASALT_VERSION:-0.11.0}
+        BASALT_COMMIT: ${BASALT_COMMIT:-14a54d72362ff3c92d15acc19fd3054cf20bc3b6}
+        BASALT_ARCHIVE_SHA256: ${BASALT_ARCHIVE_SHA256:-bb0a8b880d118b54238ae6a092bdcb74f05839545360c92849776731c3321bdb}
     environment:
       BASALT_MODEL_FILE: ${BASALT_MODEL_FILE:-Mistral-5-Nano-Preview-MXFP4.basalt}
       # Derive Basalt's alias from LOCAL_MODEL_ALIAS unless BASALT_MODEL_ALIAS
@@ -314,7 +314,7 @@ services:
       BASALT_MAX_RUNNING: ${BASALT_MAX_RUNNING:-2}
       # fp8 is Mistral 5's default; int8 is the alternative.
       BASALT_KV: ${BASALT_KV:-fp8}
-      # Must stay on: v0.10.0 refuses N|full for Mistral 5.
+      # Must stay on: Mistral 5 refuses N|full for the KV pool.
       BASALT_KV_POOL: ${BASALT_KV_POOL:-on}
       # dynamic is Mistral 5's only vision mode; image input only.
       BASALT_VISION: ${BASALT_VISION:-dynamic}
@@ -566,7 +566,7 @@ services:
     # CUDA builds currently publish only :main and sha256-* tags upstream, so
     # there is no release tag to pin. Keep :main here and pin a digest in .env
     # for reproducible pulls. Requires an NVIDIA driver >= 580.
-    image: ${DOCLING_IMAGE:-ghcr.io/docling-project/docling-serve-cu13@sha256:a6bf63fc3d0d4633497dd3629cad96d054162bff20c481ba53f8c094675ccd58}
+    image: ${DOCLING_IMAGE:-ghcr.io/docling-project/docling-serve-cu13@sha256:0955a016ba9a57c060b2db7fa4ed66043ff0af50182709b5d6bcf248978b6269}
     container_name: localme-docling-serve
     restart: unless-stopped
     environment:
@@ -695,7 +695,7 @@ services:
   # The token is kept in a separate ignored file so GoModel's `env_file: .env`
   # does not receive it. Rotate any token shared in chat/logs before use.
   cloudflared:
-    image: cloudflare/cloudflared@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
+    image: cloudflare/cloudflared@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
     container_name: localme-cloudflared
     restart: unless-stopped
     command: tunnel --no-autoupdate run

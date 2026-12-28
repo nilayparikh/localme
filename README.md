@@ -11,7 +11,7 @@
 
 LocalmE is a Docker Compose stack for a self-hosted AI gateway on an NVIDIA DGX
 Spark GB10. **Caddy** is the single entry point on port `80`. **GoModel** fronts
-the providers, **Basalt v0.10.0** serves **Mistral 5 Nano** as the local
+the providers, **Basalt v0.11.0** serves **Mistral 5 Nano** as the local
 generation engine, **Qwen3-Embedding-4B** provides local embeddings through
 llama.cpp, the **NVIDIA Nemotron 3.5 ASR Streaming NIM** provides local batch
 and live speech-to-text, and **Docling Serve** converts documents. A shared
@@ -31,12 +31,12 @@ internet.
   Nemotron 3.5 ASR Streaming 0.6B NIM through an internal OpenAI-compatible
   bridge, with auto language detection, batch and live streaming, and GoModel
   keys/allowlists/usage tracking.
-- Mistral 5 Nano on Basalt v0.10.0 with 384K context, two concurrent request
+- Mistral 5 Nano on Basalt v0.11.0 with 384K context, two concurrent request
   slots, image input (vision), and prefix/checkpoint caching.
 - Always-on local embeddings with no host port and no Caddy route.
 - Cloud models through OpenCode Go, managed alongside the local models.
 - Document conversion at `/docling`, including a browser playground.
-- Shared research memory: Cognee backend (`cognee/cognee:1.6.19`) on PostgreSQL +
+- Shared research memory: Cognee backend (`cognee/cognee:1.6.21`) on PostgreSQL +
   pgvector, exposed at `http://<host>/cognee`; OpenCode launches the
   `cognee-memory` MCP locally via `uvx` stdio. The UI is served same-origin at
   `/cognee/ui`; no SSH tunnel or extra host port is used.
@@ -293,7 +293,7 @@ The ASR NIM image (`nvcr.io/nim/nvidia/nemotron-asr-streaming:1.5`) is pulled
 automatically on first start from NGC using `.env.ngc`, and its model profile is
 cached in the `nim_cache` volume.
 
-`basalt` wraps the official prebuilt `basalt-v0.10.0-linux-arm64.tar.gz`
+`basalt` wraps the official prebuilt `basalt-v0.11.0-linux-arm64.tar.gz`
 release archive for `sm_121`; it does not compile Basalt or CUDA. The wrapper
 installs the pinned server Python environment with `uv 0.12.19` from the
 archive's `uv.lock`. The builds need no GPU and no model file; the first build
@@ -437,8 +437,8 @@ One-time Cloudflare dashboard setup:
 
    Expect `Registered tunnel connection` log lines and a **Healthy** tunnel in
    the Cloudflare dashboard. Allow outbound TCP **and** UDP `7844` to Cloudflare;
-   this host currently reports degraded transport with TCP 7844 blocked and runs
-   on QUIC only. No router port forwarding is needed.
+   cloudflared 2026.12.2's precheck reports both TCP (HTTP/2) and UDP (QUIC)
+   7844 passing on this host. No router port forwarding is needed.
 
 Remote clients use the same paths with HTTPS:
 
@@ -563,7 +563,7 @@ Cognee uses PostgreSQL for everything: relational/auth metadata in schema
 `cognee`, per-dataset vector and graph schemas (`ds_<dataset_id>`) in
 `cognee_db`, and the session cache. `ENABLE_BACKEND_ACCESS_CONTROL=true`
 (with `pgvector_shared` + `postgres_graph_shared`, one default user owning all
-datasets) is required in Cognee 1.6.19 for real dataset-scoped search: with it
+datasets) is required in Cognee 1.6.x (validated on 1.6.19) for real dataset-scoped search: with it
 off, Cognee skips dataset context and one dataset's `recall` can return another
 dataset's chunks. API calls still need a login or Cognee API key. The Postgres
 graph adapter serializes writes and does not support Cypher/`NATURAL_LANGUAGE`
@@ -574,7 +574,7 @@ searches; use graph/hybrid/chunks search types. Source bytes are stored in the
 
 Open `http://<host>/cognee/ui` and sign in with `DEFAULT_USER_EMAIL` and
 `DEFAULT_USER_PASSWORD` from `.env.cognee`. The `cognee-ui` container has no
-published host port or DB credentials; it is built from the official 1.6.19
+published host port or DB credentials; it is built from the official 1.6.21
 frontend with `basePath=/cognee/ui` so its assets, links, and login redirects
 stay under `/cognee/ui`, and Caddy rewrites the backend's refresh-cookie path
 under `/cognee`. Open the UI via the same hostname configured in
@@ -670,7 +670,7 @@ for backend health. `docker compose down -v` deletes this data; back up first.
 | `BASALT_MAX_CONTEXT` | No | Context per slot; default `393216` (384K). |
 | `BASALT_MAX_RUNNING` | No | Concurrent running requests; default `2`. |
 | `BASALT_KV` | No | KV storage: `fp8` (default) or `int8`. |
-| `BASALT_KV_POOL` | No | Must stay `on`; Basalt v0.10.0 refuses `N`/`full` for Mistral 5. |
+| `BASALT_KV_POOL` | No | Must stay `on`; Basalt v0.11.0 refuses `N`/`full` for Mistral 5. |
 | `BASALT_VISION` | No | Must stay `dynamic`; image-only input. |
 | `BASALT_PROMPT_CACHE` | No | Prompt checkpoint count per conversation; default `6`. |
 | `BASALT_CHECKPOINT_POOL_MIB` | No | Shared checkpoint pool; default `4096` MiB. |
@@ -758,7 +758,7 @@ concurrent 700-token requests ran together, and repeating an 8,302-token prompt
 reused 8,301 cached prompt tokens. Conversation parking in RAM and on disk is
 off by default (`0` MiB each). If 384K does not leave enough headroom on the
 host, lower `BASALT_MAX_CONTEXT=262144` (256K) and recreate Basalt; do not try
-to force `BASALT_KV_POOL=N|full`, which Basalt v0.10.0 refuses for Mistral 5.
+to force `BASALT_KV_POOL=N|full`, which Basalt v0.11.0 refuses for Mistral 5.
 
 ### Anthropic-compatible requests
 
@@ -1213,7 +1213,7 @@ migration failures, is in [AGENTS.md](AGENTS.md#13-troubleshooting).
 | `scripts/postgres/provision-app.sh` | Reusable per-application Postgres database/role/schema/pgvector provisioner |
 | `scripts/cognee/` | Local Docling-to-Cognee ingestion helper and Cognee backup/restore scripts |
 | `config/opencode/` | Global memory instructions (`AGENTS.md`) and local MCP client config template |
-| `docker/basalt/` | Basalt v0.10.0 release-archive wrapper and entrypoint |
+| `docker/basalt/` | Basalt v0.11.0 release-archive wrapper and entrypoint |
 | `docker/embed/` | Pinned llama.cpp image and entrypoint |
 | `docker/asr-bridge/` | OpenAI-to-NIM gRPC bridge Dockerfile, pinned requirements, and app |
 | `docker/tts-bridge/` | Qwen3-TTS 0.6B CustomVoice OpenAI-compatible bridge Dockerfile, pinned requirements, and app |
@@ -1235,7 +1235,7 @@ troubleshooting. Keep the two in sync when behavior changes.
 - [GoModel](https://github.com/enterpilot/gomodel) - AI gateway and reverse proxy
 - [Caddy](https://github.com/caddyserver/caddy) - port-80 edge and path routing
 - [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) - outbound-only remote access to Caddy
-- [Basalt](https://github.com/jesdga95/basalt) - local inference engine, official v0.10.0 release archive
+- [Basalt](https://github.com/jesdga95/basalt) - local inference engine, official v0.11.0 release archive
 - [uv](https://github.com/astral-sh/uv) - pinned Python environment builder used in the Basalt image
 - [Mistral 5 Nano Basalt pack](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) - `.basalt` model file
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) - local embedding server

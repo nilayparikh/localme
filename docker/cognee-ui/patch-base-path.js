@@ -1,4 +1,4 @@
-// Adapt the official Cognee UI 1.6.19 source to Caddy's canonical subpath:
+// Adapt the official Cognee UI 1.6.21 source to Caddy's canonical subpath:
 // 1. Next.js basePath so generated assets and router links stay under it.
 // 2. Hardcoded window.location local-mode paths that bypass Next's basePath.
 const fs = require("fs");

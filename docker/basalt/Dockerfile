@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Basalt v0.10.0 for the DGX Spark GB10 (Arm64, compute capability 12.1).
+# Basalt v0.11.0 for the DGX Spark GB10 (Arm64, compute capability 12.1).
 #
 # Upstream publishes a prebuilt arm64 archive for sm_121, but no container
 # image. This image wraps that release archive without compiling Basalt:
@@ -13,9 +13,9 @@
 #   docker compose build basalt
 
 ARG CUDA_TAG=13.0.2
-ARG BASALT_VERSION=0.10.0
-ARG BASALT_COMMIT=a4cfc94f798402d9895a55a68fdd3fafcc6ec429
-ARG BASALT_ARCHIVE_SHA256=990e5b1fca0d971cc3c59ab9aca50104a191e9641bcc100cc43fb10123e541f7
+ARG BASALT_VERSION=0.11.0
+ARG BASALT_COMMIT=14a54d72362ff3c92d15acc19fd3054cf20bc3b6
+ARG BASALT_ARCHIVE_SHA256=bb0a8b880d118b54238ae6a092bdcb74f05839545360c92849776731c3321bdb
 ARG UV_VERSION=0.12.19
 ARG UV_SHA256=0804e9b164c64b6914182d5920c08551958a095986f10a3731056df701126436
 
