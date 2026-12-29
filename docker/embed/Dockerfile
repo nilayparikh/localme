@@ -12,8 +12,8 @@
 #
 # or directly:
 #   docker build -f docker/embed/Dockerfile \
-#     --build-arg LLAMA_COMMIT=1579b02545274244eb159d204218d8dfab37baf0 \
-#     -t localme/embed:1579b025 .
+#     --build-arg LLAMA_COMMIT=7b923e60af99239b876f33c192b736623ab573cf \
+#     -t localme/embed:1.2.0 .
 #
 # Building needs no GPU and no model file. The host needs an NVIDIA driver
 # >= R580 and the NVIDIA container runtime; the GPU is reached at run time.
@@ -24,7 +24,7 @@ ARG CUDA_TAG=13.0.3
 FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
 ARG LLAMA_REPO=https://github.com/ggml-org/llama.cpp.git
-ARG LLAMA_COMMIT=1579b02545274244eb159d204218d8dfab37baf0
+ARG LLAMA_COMMIT=7b923e60af99239b876f33c192b736623ab573cf
 ARG LLAMA_CUDA_ARCH=121
 # nvcc is memory-hungry. Keep the default modest while Basalt is resident;
 # raise it only after stopping the active local engine.
@@ -69,7 +69,7 @@ RUN cmake -S . -B build \
 # ----------------------------------------------------------------- final stage
 FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04 AS runtime
 
-ARG LLAMA_COMMIT=1579b02545274244eb159d204218d8dfab37baf0
+ARG LLAMA_COMMIT=7b923e60af99239b876f33c192b736623ab573cf
 
 LABEL org.opencontainers.image.title="llama.cpp embedding server" \
       org.opencontainers.image.description="Qwen3-Embedding-4B server for Arm64 / sm_121" \

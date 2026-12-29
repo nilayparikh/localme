@@ -377,7 +377,7 @@ services:
   # local-embeddings alias. On a cold boot, start Basalt first so it can size
   # its expert cache before this service loads; see the README.
   qwen-embed:
-    image: ${EMBED_IMAGE:-localme/embed:1579b025}
+    image: ${EMBED_IMAGE:-localme/embed:1.2.0}
     container_name: localme-qwen-embed
     restart: unless-stopped
     build:
@@ -386,7 +386,7 @@ services:
       args:
         CUDA_TAG: ${EMBED_CUDA_TAG:-13.0.3}
         LLAMA_REPO: ${EMBED_BUILD_REPO:-https://github.com/ggml-org/llama.cpp.git}
-        LLAMA_COMMIT: ${EMBED_BUILD_COMMIT:-1579b02545274244eb159d204218d8dfab37baf0}
+        LLAMA_COMMIT: ${EMBED_BUILD_COMMIT:-7b923e60af99239b876f33c192b736623ab573cf}
         LLAMA_CUDA_ARCH: ${EMBED_CUDA_ARCH:-121}
         # 4 is safe beside a resident Basalt engine; see the README before
         # raising it.

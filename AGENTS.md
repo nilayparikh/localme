@@ -661,8 +661,8 @@ requirement in v0.11.0, and `BASALT_KV=q4_0` is not valid for Mistral 5.
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `EMBED_IMAGE` | No | Local image tag. Default `localme/embed:1579b025`; build with `docker compose build qwen-embed`. |
-| `EMBED_CUDA_TAG` / `EMBED_BUILD_REPO` / `EMBED_BUILD_COMMIT` / `EMBED_CUDA_ARCH` | No | llama.cpp build inputs. Defaults pin upstream commit `1579b02545274244eb159d204218d8dfab37baf0` (release `v1.1.1`) on CUDA `13.0.3` for `sm_121`. |
+| `EMBED_IMAGE` | No | Local image tag. Default `localme/embed:1.2.0`; build with `docker compose build qwen-embed`. |
+| `EMBED_CUDA_TAG` / `EMBED_BUILD_REPO` / `EMBED_BUILD_COMMIT` / `EMBED_CUDA_ARCH` | No | llama.cpp build inputs. Defaults pin upstream commit `7b923e60af99239b876f33c192b736623ab573cf` (release `v1.2.0`) on CUDA `13.0.3` for `sm_121`. |
 | `EMBED_BUILD_JOBS` | No | Compile jobs. Default `4`, safe beside resident Basalt; raise only after stopping the active engine. |
 | `EMBED_MODEL_HOST_DIR` | No | Host directory containing the GGUF. Default `$HOME/models/embedding`; mounted read-only at `/models`. |
 | `EMBED_MODEL_FILE` | No | GGUF file. Default `Qwen3-Embedding-4B-Q5_K_M.gguf`. Q4_K_M is the lower-memory fallback; Q8_0 is higher quality. |
@@ -1243,8 +1243,8 @@ hf download Qwen/Qwen3-Embedding-4B-GGUF \
 docker compose build qwen-embed
 ```
 
-The image pins upstream llama.cpp release `v1.1.1` at commit
-`1579b02545274244eb159d204218d8dfab37baf0`, builds only `llama-server` for
+The image pins upstream llama.cpp release `v1.2.0` at commit
+`7b923e60af99239b876f33c192b736623ab573cf`, builds only `llama-server` for
 `sm_121` on CUDA `13.0.3`, and verifies the fetched commit. The GGUF is mounted
 read-only at `/models`; it is never copied into the image or a named volume.
 Set `EMBED_MODEL_HOST_DIR` in `.env` if the file lives elsewhere.
@@ -2422,6 +2422,8 @@ under load. If experts spill or memory is below the floor, see
 | 2026-12-28 | Replace the Markdown archive design with direct Cognee storage: no workspace `.md`, datasets `project-<slug>`/`general`, attribution prefix `Agent:`/`Source:`/`Source-SHA256:`, cross-dataset recall, NodeSets as tags, local `ingest.py` helper; backups are `pg_dump` + `cognee_data` | User changed the requirement to keep no intermediate files and store parsed documents directly; cross-agent recall now happens across all datasets before work. Dataset scoping replaces NodeSet filtering unavailable in current MCP `recall`. |
 | 2026-12-28 | Add `cognee-ui` as an internal Docker service mapped to `http://<host>/cognee/ui`, rebuilding the pinned official 1.6.19 frontend with `basePath=/cognee/ui` and patched local-login redirects; rewrite Caddy `/api/` `Location` and `auth_token_refresh` `Set-Cookie` path under `/cognee`; restore `AUTH_TOKEN_COOKIE_SECURE=false` | User asked for a server-hosted UI on the canonical path with no published host port or extra hostname. An unpatched local `uvx` UI had `Session expired` because the refresh cookie `Path=/api/v1/auth` and hardcoded `/local-login` redirects were lost under the stripped Caddy prefix. Same-origin basePath + cookie rewrite keeps the UI, API, and MCP on one canonical `/cognee` path with no SSH tunnel. |
 | 2026-12-28 | Upgrade the pinned stack: Basalt v0.10.0 → v0.11.0 (archive `bb0a8b88…`, commit `14a54d72`, no flags removed, `.basalt` v2 and config v2 unchanged), GoModel `0.2.11` → `0.2.15`, Cognee backend + `cognee-ui` `1.6.19` → `1.6.21`, Docling Serve cu13 `a6bf63fc…` (1.41.0) → `0955a016…` (1.43.0), and `cloudflared` `2026.12.0` → `2026.12.2`; keep Caddy `2.11.9`, pgvector `1.0.0-pg17` (PG 17.12), NIM `1.5.1`, `alpine 3.21.10`, `cognee-mcp 1.0.1`, `qwen-tts 0.1.1`, and `nvidia-riva-client 2.29.0` | Upstream audit found all of the above behind; Basalt 0.11.0 gives ~40% faster Mistral 5 Nano writes on one card and Cognee 1.6.20/1.6.21 are fix-only with no migrations. Cold-started Basalt alone at 117 GiB `MemAvailable`; verified `basalt doctor`, zero expert spill, `52,570 MiB` in `nvidia-smi`, 384K/2-slot/vision/prompt-cache (`cache_n=3220`), ~38 GiB `MemAvailable` with the full stack idle, GoModel failover both ways, Cognee UI login/refresh, and Docling conversion. Skipped PostgreSQL 19 major (dump/restore, no need) and blanket Python bridge upgrades (`qwen-tts==0.1.1` pins `transformers==4.57.3`, `accelerate==1.12.0`). |
+
+| 2026-12-29 | Rebuild `qwen-embed` from llama.cpp v1.2.0 (`7b923e60af99239b876f33c192b736623ab573cf`), tag `localme/embed:1.2.0` | Optional final upgrade in the same audit; verified 2560 dimensions via both `local-embeddings` and `llama-cpp/qwen3-embedding-4b`, a 32,003-token request at 32K context, and ~8,028 MiB GPU beside Basalt 0.11.0 (~37 GiB `MemAvailable`). Kept `localme/embed:1579b025` as rollback. |
 
 Keep this table updated when a behavior or boundary changes. Docs-only commits
 do not need an entry unless they change an operating decision.
