@@ -9,24 +9,22 @@
 #
 # Required environment:
 #   POSTGRES_PASSWORD    password for the PostgreSQL admin role (PGADMIN_ROLE)
-#   APP_NAME             lowercase identifier, e.g. cognee
+#   APP_NAME             lowercase identifier, e.g. myapp
 #   APP_PASSWORD         password for the new application role
-#                        (DB_PASSWORD is accepted as a fallback so the Cognee
-#                        env file does not need to duplicate it)
 # Optional environment (defaults):
-#   APP_DB=cognee_db, APP_ROLE=cognee_user, APP_SCHEMA=cognee
-#   APP_VECTOR=1 (install pgvector; APP_VECTOR_SCHEMA defaults to app_schema)
-#   APP_VECTOR_SCHEMA=public (optional shared-extension schema)
-#   APP_SEARCH_PATH=app_schema (optional override, e.g. "cognee, public")
-#   APP_ALLOW_CREATE_SCHEMA=0 (1 grants CREATE on this dedicated DB so
-#                              Cognee's per-dataset handlers can make ds_* schemas)
+#   APP_DB=${APP_NAME}_db, APP_ROLE=${APP_NAME}_user, APP_SCHEMA=${APP_NAME}
+#   APP_VECTOR=0 (set 1 to install pgvector in the application's own schema)
+#   APP_VECTOR_SCHEMA=app_schema (or public for a shared extension)
+#   APP_SEARCH_PATH=app_schema (optional override)
+#   APP_ALLOW_CREATE_SCHEMA=0 (1 grants CREATE on this dedicated DB for
+#                              applications that manage their own schemas)
 #   APP_ROLE_CONNECTION_LIMIT=24, APP_DB_CONNECTION_LIMIT=32
 #   PGHOST=postgres, PGPORT=5432, PGADMIN_ROLE=postgres
 #
 # This script is intentionally not mounted into docker-entrypoint-initdb.d:
-# those hooks run once on an empty volume. Run it through the one-shot
-# cognee-db-init service (or `docker compose run --rm cognee-db-init`) so it is
-# safe on an existing cluster and reusable for future applications.
+# those hooks run once on an empty volume. Run it in a one-shot container on
+# the Compose network (mount this script read-only into the pinned Postgres
+# image) so it is safe on an existing cluster and reusable for future apps.
 
 set -Eeuo pipefail
 
@@ -144,9 +142,9 @@ SELECT format('GRANT USAGE, CREATE ON SCHEMA %I TO %I', :'app_schema', :'app_rol
 -- application's objects in its own schema. Nobody but the admin may write there.
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 SELECT format('REVOKE CREATE ON SCHEMA public FROM %I', :'app_role') \gexec
--- When pgvector is installed in public (Cognee's shared dataset handlers pin
--- search_path to ds_<id>, public), the application role needs USAGE on public
--- to resolve the vector/halfvec types. CREATE is still denied.
+-- When pgvector is installed in public (APP_VECTOR_SCHEMA=public), the
+-- application role needs USAGE on public to resolve vector/halfvec types.
+-- CREATE is still denied.
 SELECT format('GRANT USAGE ON SCHEMA public TO %I', :'app_role') WHERE :vector_in_public = 1 \gexec
 SELECT format('REVOKE USAGE ON SCHEMA public FROM %I', :'app_role') WHERE :vector_in_public = 0 \gexec
 SQL

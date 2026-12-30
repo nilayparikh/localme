@@ -9,10 +9,9 @@ name: localme
 # Plain `docker compose up -d` starts Basalt (Mistral 5 Nano), the local
 # embedding server, the NVIDIA Nemotron 3.5 ASR Streaming NIM plus its
 # OpenAI-compatible bridge, GoModel, Docling, Caddy, and the Cloudflare Tunnel
-# connector. The shared PostgreSQL server, its one-shot Cognee provisioner,
-# the Cognee backend API, and the same-origin Cognee UI (`cognee-ui`, no host
-# port) are part of the stack too. Cognee MCP runs locally on the developer
-# machine. See AGENTS.md.
+# connector. The shared, application-agnostic PostgreSQL server is part of the
+# stack too; applications get their own database/role/schema via
+# scripts/postgres/provision-app.sh. See AGENTS.md.
 # The NIM is an INT8 ASR profile (~9 GiB total for batch_size=32) inside the
 # planned 8-12 GiB local ASR budget. The old Qwen/vLLM service block has been
 # removed; /vllm/* in Caddy remains an operations-only escape hatch for an
@@ -158,131 +157,6 @@ services:
       driver: json-file
       options:
         max-size: "10m"
-        max-file: "3"
-
-  # One-shot, idempotent provisioning of Cognee's isolated database objects.
-  # The script is generic (APP_* variables); future applications reuse it for
-  # their own database, role, and schema. It does not run on every backend
-  # start, so it is safe for an existing PostgreSQL volume.
-  cognee-db-init:
-    image: ${POSTGRES_IMAGE:-pgvector/pgvector:1.0.0-pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061}
-    container_name: localme-cognee-db-init
-    restart: "no"
-    env_file:
-      - .env.postgres
-      - .env.cognee
-    environment:
-      PGHOST: postgres
-      PGPORT: "5432"
-      PGADMIN_ROLE: postgres
-      APP_NAME: cognee
-      APP_DB: cognee_db
-      APP_ROLE: cognee_user
-      APP_SCHEMA: cognee
-      APP_VECTOR: "1"
-      # With Cognee access control on, pgvector_shared creates one ds_<dataset>
-      # schema per dataset inside cognee_db. Those handlers pin search_path to
-      # ds_<id>, public, so the shared vector extension must live in public.
-      # Cognee's relational tables stay in cognee; the role never gets CREATE
-      # on public and cannot create databases or roles.
-      APP_VECTOR_SCHEMA: public
-      APP_SEARCH_PATH: "cognee, public"
-      APP_ALLOW_CREATE_SCHEMA: "1"
-      APP_ROLE_CONNECTION_LIMIT: "24"
-      APP_DB_CONNECTION_LIMIT: "32"
-      TZ: ${TZ:-UTC}
-    volumes:
-      - ./scripts/postgres/provision-app.sh:/scripts/provision-app.sh:ro
-    entrypoint: ["/bin/bash", "/scripts/provision-app.sh"]
-    depends_on:
-      postgres:
-        condition: service_healthy
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  # Cognee backend API. There is no MCP container and no published host port on
-  # the server: LAN clients, the local uvx MCP, and ingestion scripts all reach
-  # Caddy at /cognee/api/v1/* and /cognee/health. Caddy strips /cognee and
-  # rewrites root-relative /api/ Location redirects and auth cookie paths back
-  # under /cognee. Only the backend owns Alembic/data migrations and DB
-  # credentials; MCP has no DB connection. Caddy does not depend on Cognee
-  # health, so a Cognee outage cannot block the inference stack.
-  cognee:
-    image: ${COGNEE_IMAGE:-cognee/cognee:1.6.21@sha256:640181230ae367293a735a2eae5ce6b1c31eac8260c65aee08266db8d47b8c27}
-    container_name: localme-cognee
-    restart: unless-stopped
-    env_file:
-      - .env.cognee
-    environment:
-      TZ: ${TZ:-UTC}
-    volumes:
-      # PostgreSQL is the relational, vector, graph, and session-cache store.
-      # These volumes hold uploaded source bytes and runtime state. cognee_data
-      # is part of the backup because there is no separate Markdown archive.
-      - cognee_data:/cognee-storage/data
-      - cognee_system:/cognee-storage/system
-    depends_on:
-      postgres:
-        condition: service_healthy
-      cognee-db-init:
-        condition: service_completed_successfully
-      gomodel:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
-      interval: 15s
-      timeout: 10s
-      retries: 12
-      start_period: 90s
-    stop_grace_period: 30s
-    deploy:
-      resources:
-        limits:
-          cpus: "4.0"
-          memory: 4g
-    logging:
-      driver: json-file
-      options:
-        max-size: "20m"
-        max-file: "3"
-
-  # Cognee UI, built from the official 1.6.21 frontend with basePath=/cognee/ui
-  # so its assets and router links work under Caddy's canonical subpath.
-  # No host port, no env_file (no DB credentials), no Caddy dependency on its
-  # health: a UI outage does not block the API or inference stack.
-  cognee-ui:
-    image: ${COGNEE_UI_IMAGE:-localme/cognee-ui:1.6.21}
-    container_name: localme-cognee-ui
-    restart: unless-stopped
-    build:
-      context: .
-      dockerfile: docker/cognee-ui/Dockerfile
-      args:
-        COGNEE_VERSION: "1.6.21"
-        COGNEE_ARCHIVE_SHA256: 632a3e99aeacc41f06fb931386f093bd9e180d0e491745d00f6891fb7ae3a8dd
-        UI_BASE_PATH: /cognee/ui
-    environment:
-      TZ: ${TZ:-UTC}
-      # Browser-reachable base URL (never the internal service name). The UI
-      # and API are same-origin on http://barsana by default, so cookies work
-      # without CORS. Override COGNEE_UI_BACKEND_URL only if the UI is served
-      # under a different browser hostname.
-      COGNEE_BACKEND_URL: ${COGNEE_UI_BACKEND_URL:-http://barsana/cognee}
-    depends_on:
-      cognee:
-        condition: service_healthy
-    deploy:
-      resources:
-        limits:
-          cpus: "2.0"
-          memory: 1g
-    logging:
-      driver: json-file
-      options:
-        max-size: "20m"
         max-file: "3"
 
   # Basalt local engine (Mistral 5 Nano on Basalt v0.10.0). Plain
@@ -719,8 +593,6 @@ volumes:
   basalt_data:
   nim_cache:
   postgres_data:
-  cognee_data:
-  cognee_system:
 
 networks:
   # Private bridge shared only by Caddy and cloudflared.

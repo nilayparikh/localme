@@ -242,9 +242,8 @@ providers:
 virtual_models:
   # One client-facing name for local chat. Basalt is always tried first; on a
   # retryable failure or a 300-second per-attempt budget, GoModel fails over to
-  # OpenCode Go's Hy4.1 flash. This applies to every client using local-llm
-  # (including Cognee via its restricted managed key): prompts and stored memory
-  # content may reach OpenCode Go and incur usage cost during a local outage.
+  # OpenCode Go's Hy4.1 flash. This applies to every client using local-llm:
+  # prompts may reach OpenCode Go and incur usage cost during a local outage.
   # The Basalt provider also serves the same unqualified alias directly.
   - source: "${LOCAL_MODEL_ALIAS:-local-llm}"
     strategy: failover

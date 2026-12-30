@@ -3,7 +3,6 @@
 !.env.example
 !.env.cloudflare.example
 !.env.postgres.example
-!.env.cognee.example
 *.log
 .DS_Store
 __pycache__/

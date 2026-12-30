@@ -10,13 +10,12 @@ memory, and why the current configuration is intentionally left unchanged.
 engines to chase a lower idle number, as long as headroom remains.**
 
 All four local engines (`basalt`, `qwen-embed`, `nemotron-nim`/`asr-bridge`,
-`tts-bridge`), the shared PostgreSQL server with the Cognee backend, and Docling
-Serve stay running. Clients never wait for a model to
-load, and GoModel remains the only client-facing inference gateway with its full
-catalog available at all times. Cognee UI and MCP are local developer-machine
-processes, not server workloads. The reason this is affordable is the workload's
-grouping: no single request uses all engines at once, so the *concurrent*
-working set is much smaller than the sum of everything resident.
+`tts-bridge`), the shared PostgreSQL server, and Docling Serve stay running.
+Clients never wait for a model to load, and GoModel remains the only
+client-facing inference gateway with its full catalog available at all times.
+The reason this is affordable is the workload's grouping: no single request
+uses all engines at once, so the *concurrent* working set is much smaller than
+the sum of everything resident.
 
 The current serving settings — 384K Basalt context, 2 slots, `fp8` KV with
 `--kv-pool on`, 4 GiB checkpoint pool, 0 MiB conversation cache, 12288 MiB VRAM
@@ -28,7 +27,7 @@ deliberate change to those invariants, not an automatic optimization.
 
 ## Workload groups
 
-Requests fall into five groups. A request belongs to one group, never all five:
+Requests fall into four groups. A request belongs to one group, never all four:
 
 | Group | Services used together | Typical path |
 |---|---|---|
@@ -36,7 +35,6 @@ Requests fall into five groups. A request belongs to one group, never all five:
 | Group 2 | LLM + embeddings | Chat with retrieval / RAG (`local-llm`, `local-embeddings`) |
 | Group 3 | ASR + LLM | Live or batch transcription plus chat (`local-asr`, `local-llm`) |
 | Group 4 | TTS | Speech synthesis alone (`local-tts`) |
-| Group 5 | Cognee + PostgreSQL + embeddings/LLM | Shared-memory ingestion or recall; Docling may convert first, then Cognee stores and extracts with `local-llm` (Basalt first, Hy4.1 flash failover) and local embeddings |
 
 Consequences for memory:
 
@@ -46,18 +44,10 @@ Consequences for memory:
 - Docling's model-loading spike happens only in Group 1, beside `qwen-embed`,
   with no Basalt resident.
 - TTS runs alone in Group 4.
-- Group 5 is CPU-only on the server except for the LLM and embedding calls it
-  makes; PostgreSQL and Cognee are hard-capped at 1 GiB and 4 GiB. A Cognee
-  extraction on `local-llm` uses Basalt's two slots when local, so a large
-  ingestion can contend with chat but does not add a second generation engine.
 - Cloud models (`opencode-go/*` and `opencode-embed/*`) run remotely and consume no
   local memory in any group.
-- Group 5 adds PostgreSQL and the Cognee backend, both CPU-only and memory
-  capped (1 GiB and 4 GiB respectively). Idle measured usage after setup was
-  ~73 MiB for PostgreSQL and ~712 MiB for Cognee; an extraction job's LLM calls
-  use `local-llm` (Basalt first, `opencode-go/hy4-flash` on failure or 300s
-  timeout). The same-origin `cognee-ui` container adds ~111 MiB; MCP runs on
-  the developer machine and adds nothing to the server.
+- PostgreSQL is CPU-only and hard-capped at 1 GiB (~73 MiB idle). It is a
+  shared, application-agnostic server with no default application schema.
 
 This is why the conservative "whole stack + Docling under load + all engines
 active at once" worst case is not the operating case.
@@ -74,8 +64,7 @@ no active inference load (`nvidia-smi`, `docker stats`, `free -h`):
 | `tritonserver` (`nemotron-nim`) | 3,339 MiB (~3.3 GiB) | 5.84 GiB | Nemotron 3.5 ASR Streaming 0.6B, INT8 `batch_size=32` |
 | `python3` (`tts-bridge`) | 2,417 MiB (~2.4 GiB) | 1.83 GiB | Qwen3-TTS 12Hz 0.6B CustomVoice bf16 |
 | `docling-serve` | none while idle | 0.82 GiB | models load on first conversion |
-| `postgres` (shared) | none | 0.07 GiB (73 MiB) | 1 GiB cap; Cognee uses `cognee_db` |
-| `cognee` (backend only) | none | 0.70 GiB (712 MiB) | 4 GiB cap; no server UI/MCP |
+| `postgres` (shared) | none | 0.07 GiB (73 MiB) | 1 GiB cap; no default application schema |
 | GoModel, Caddy, `asr-bridge`, `cloudflared` | none | ~0.13 GiB combined | no local model |
 | Xorg + GNOME Shell (host desktop) | 24 MiB | host | — |
 

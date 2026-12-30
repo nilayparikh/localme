@@ -3,7 +3,6 @@
 !.env.example
 !.env.cloudflare.example
 !.env.postgres.example
-!.env.cognee.example
 .git
 .gitignore
 backups

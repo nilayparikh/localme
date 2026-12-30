@@ -1,28 +1,14 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "websearch": false,
+  "permissions": [
+    { "action": "skill", "resource": "*", "effect": "allow" }
+  ],
   "mcp": {
     "servers": {
-      "cognee-memory": {
+      "browse": {
         "type": "local",
-        "protocol": "2026-07-28",
-        "cwd": "/home/nilayparikh/.config/opencode",
-        "command": [
-          "/home/nilayparikh/.local/bin/uvx",
-          "--from",
-          "cognee-mcp==1.0.1",
-          "cognee-mcp"
-        ],
-        "environment": {
-          "COGNEE_BASE_URL": "http://barsana/cognee",
-          "COGNEE_API_KEY": "{file:~/.config/opencode/secrets/cognee-memory-api-key}",
-          "COGNEE_API_AUTH_SCHEME": "x-api-key",
-          "PYTHONUNBUFFERED": "1"
-        },
-        "timeout": {
-          "startup": 120000,
-          "catalog": 120000,
-          "execution": 1800000
-        }
+        "command": ["browse", "mcp"]
       }
     }
   }
