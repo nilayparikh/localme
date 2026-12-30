@@ -183,7 +183,7 @@ These are the current design constraints. Treat them as load-bearing.
     `cloudflared` is a permanent Compose service on the private `tunnel`
     network shared only with Caddy. It publishes no host port, uses
     `--no-autoupdate`, and its published or private-hostname route must target
-    `http://caddy:80` (or the equivalent `http://openai.barsana.internal:80`
+    `http://caddy:80` (or the equivalent `http://<private-host>:80`
     alias on Caddy), never another service or `localhost:80`. The remotely
     managed tunnel token is read from `.env.cloudflare`. A public hostname
     routed to Caddy exposes all Caddy paths unless restricted: protect admin
@@ -253,7 +253,7 @@ curl / Browser ─────────► Caddy :80 ──► /docling  Docl
 
 Caddy joins both the default Compose network and the private `tunnel` network;
 `cloudflared` joins only `tunnel`. Caddy's `tunnel` membership also carries the
-`openai.barsana.internal` DNS alias, giving a private-hostname route a stable
+`<private-host>` DNS alias, giving a private-hostname route a stable
 origin name. The tunnel can therefore resolve and reach Caddy only, while Caddy
 reaches GoModel, Basalt, embeddings, Docling, and an external `/vllm` target
 over the host/default network. Remote traffic enters the same Caddy path
@@ -1291,7 +1291,7 @@ remote address; use Cloudflare Access/rules for public-client identity.
   `CADDY_ALLOWED_NETWORKS` and expect the port mapping to do it. For stronger
   LAN isolation, bind `CADDY_BIND_ADDR` to a specific LAN IP instead of
   `0.0.0.0` only if loopback verification, all LAN IPs, and IPv6 clients of
-  `barsana` use that address (on this multi-homed host `0.0.0.0` is safer).
+  all LAN clients use that address (on this multi-homed host `0.0.0.0` is safer).
   Tunnel traffic arrives from cloudflared's Docker IP and passes the
   guard; use Cloudflare Access/edge rules for public authentication and protect
   `/gomodel`, `/basalt`, and `/docling` paths. Block `/vllm/*` publicly.
@@ -1588,7 +1588,7 @@ docker run --rm -v localme_basalt_data:/data alpine chown -R 1000:1000 /data
    other service and do not use `localhost:80`. Saving creates the proxied
    Cloudflare DNS record. For Cloudflare One Client access, add a **Private
    hostname** route instead. Set its origin to `http://caddy:80`; Caddy also
-   carries the `openai.barsana.internal` Docker DNS alias on `tunnel` if you
+   carries the `<private-host>` Docker DNS alias on `tunnel` if you
    prefer that origin name. The client device, not the connector, resolves the
    private hostname through Cloudflare One Client.
 4. Apply the Compose network/service and start the connector:
@@ -1906,7 +1906,7 @@ docker compose logs --tail=100 cloudflared   # expect Registered tunnel connecti
 docker network inspect localme_tunnel --format '{{range .Containers}}{{.Name}} {{end}}'
 # expect only localme-caddy and localme-cloudflared
 docker run --rm --network localme_tunnel busybox:1.37 \
-  wget -qO- -T 3 http://openai.barsana.internal/caddy/healthz   # returns ok
+  wget -qO- -T 3 http://<private-host>/caddy/healthz   # returns ok
 curl -fsS https://<tunnel-host>/caddy/healthz
 set -a; . ./.env; set +a
 curl -fsS -H "Authorization: Bearer $GOMODEL_MASTER_KEY" \
@@ -2047,8 +2047,8 @@ under load. If experts spill or memory is below the floor, see
 | Logging policy in `config.yaml` | Confirm vectors and audio are still excluded from SQLite. Recreate `gomodel`. |
 | `TUNNEL_TOKEN` / `.env.cloudflare` | Never add it to `.env`. Rotate in Cloudflare if exposed, keep the file mode `600`, and recreate `cloudflared`. Recreate `gomodel` too if the token ever sat in `.env`. |
 | `cloudflared` image, command, or network | Keep it outbound-only, no host ports, `--no-autoupdate`, and only on `tunnel` with Caddy. Current image pin: `cloudflare/cloudflared@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4` (2026.12.2). Recreate `cloudflared`. |
-| Caddy networks or `tunnel` network | Only Caddy and cloudflared may share `tunnel`; recreate Caddy and cloudflared. Keep Caddy's Docker subnet inside `CADDY_ALLOWED_NETWORKS`. If the `openai.barsana.internal` alias changes, update the Cloudflare route origin and recreate Caddy. |
-| Cloudflare public or private-hostname route | Service URL must be `http://caddy:80` (or `http://openai.barsana.internal:80`); configure Access for admin/Docling paths and block `/vllm/*`; update README/AGENTS verification hostname examples. No container recreate needed for dashboard route changes. |
+| Caddy networks or `tunnel` network | Only Caddy and cloudflared may share `tunnel`; recreate Caddy and cloudflared. Keep Caddy's Docker subnet inside `CADDY_ALLOWED_NETWORKS`. If the `<private-host>` alias changes, update the Cloudflare route origin and recreate Caddy. |
+| Cloudflare public or private-hostname route | Service URL must be `http://caddy:80` (or `http://<private-host>:80`); configure Access for admin/Docling paths and block `/vllm/*`; update README/AGENTS verification hostname examples. No container recreate needed for dashboard route changes. |
 | `.env.example` defaults | Keep aligned with Compose defaults and README/AGENTS counts. |
 | `.env.postgres` / `postgres` image or admin password | Recreate `postgres` only for deliberate rotation; existing `postgres_data` is preserved. Never move these secrets into `.env`. |
 | `scripts/postgres/provision-app.sh` or `APP_*` | Re-run the idempotent provisioner in a one-shot container on the Compose network before recreating the affected application container. |
@@ -2066,7 +2066,7 @@ under load. If experts spill or memory is below the floor, see
 | 2026-12-14 | Raise local embedding context from 8192 to 32768 (`3d02232`) | Use the model's published 32K maximum; keep `EMBED_UBATCH=8192`. |
 | 2026-12-14 | Document AnythingLLM prefixes as blank (`6f21c27`) | Qwen wants a newline before `Query:`; AnythingLLM's field is single-line. |
 | 2026-12-15 | Add permanent Cloudflare Tunnel connector with token in `.env.cloudflare` | Outbound-only remote access without router port forwarding; connector joins only the private `tunnel` network with Caddy so it can reach only `caddy:80`. Keeping the token out of `.env` prevents GoModel from receiving it through `env_file`. |
-| 2026-12-15 | Add the `openai.barsana.internal` Docker DNS alias to Caddy on the `tunnel` network | Gives a Cloudflare private-hostname route a stable origin name while keeping the tunnel restricted to Caddy; the alias is not published to the host or LAN. |
+| 2026-12-15 | Add the `<private-host>` Docker DNS alias to Caddy on the `tunnel` network | Gives a Cloudflare private-hostname route a stable origin name while keeping the tunnel restricted to Caddy; the alias is not published to the host or LAN. |
 | 2026-12-15 | Keep Caddy HTTP-only and leave port `443` closed | LAN TLS needs a certificate and client trust; remote HTTPS already terminates at Cloudflare. An unused TLS listener or published port would only widen the attack surface. |
 | 2026-12-22 | Replace the legacy Basalt fork and Qwen 3.8 Flash Next with official Basalt v0.10.0 wrapping the prebuilt `sm_121` release archive and Mistral 5 Nano | Native Arm64/sm_121 release artifacts remove local compilation and the legacy fork pin; Mistral 5 Nano fits a 384K, two-slot, vision, prefix-cached configuration with roughly 28-32 GiB headroom. |
 | 2026-12-22 | Rename the shared local client alias to `local-llm` | Keep one engine-agnostic client name across the model and engine replacement; update GoModel virtual redirect and metadata together. |
