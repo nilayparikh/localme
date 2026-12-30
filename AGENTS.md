@@ -2115,9 +2115,10 @@ do not need an entry unless they change an operating decision.
 | `.env.cloudflare.example` | Template for `.env.cloudflare` (tunnel token only; never commit the real file) |
 | `.dockerignore` | Keeps `.env`, `.env.*`, `.git`, models, and local artifacts out of the build context |
 | `.gitignore` | Ignores `.env`, `.env.*` (except `.env.example`, `.env.cloudflare.example`, `.env.postgres.example`), Python bytecode, and local artifacts |
-| `README.md` | User-facing setup and usage guide |
+| `README.md` | Short user-facing guide and links to detailed docs |
 | `AGENTS.md` | This maintainer and agent reference |
 | `MEMORY_MANAGEMENT.md` | Workload-group memory model, measured baseline, and the decision to keep all engines hot with current cache/reserve settings |
+| `docs/` | Operational guides (`user-guide.md` full user guide, `windows-browser-relay.md`) |
 
 ## Credits
 
